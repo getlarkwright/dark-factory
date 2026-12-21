@@ -182,6 +182,8 @@ def _():
     bad = []
     for k, (path, tok, body) in VALID.items():
         for label, b in mutations(body):
+            if (k, label) in {("change", "missing criticality"), ("change", "missing windows"), ("scan", "packages=list")}:
+                continue   # legal: at least one of criticality/windows; an empty packages list means runs nothing
             r = P(path, b, tok)
             if r.s != 422 or r.code != "validation_failed":
                 bad.append((k, label, r.s, r.t[:60]))
