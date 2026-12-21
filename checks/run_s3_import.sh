@@ -16,6 +16,7 @@ echo "-- kill -9 of the stage-3 service: the as_of floor survives"
 docker kill imp3-$TAG >/dev/null; docker start imp3-$TAG >/dev/null; for i in $(seq 1 60); do curl -sf http://127.0.0.1:$P3/health >/dev/null && break; sleep 1; done
 python3 -I $REPO/checks/s3_import.py floor http://127.0.0.1:$P3 $OUT 2>&1 | tail -6
 echo "-- and the state script (yanks, freezes, replays, round trip) on the imported stage-2 document, after the restart"
+python3 -I $REPO/checks/s3_import.py reimport http://127.0.0.1:$P3 $OUT 2>&1 | tail -2
 python3 -I - <<PY
 import sys, json, subprocess
 sys.path.insert(0,"$REPO/checks")

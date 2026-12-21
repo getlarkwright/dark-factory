@@ -50,6 +50,8 @@ if mode == "check":
         # exposures of the imported state at day 4 are unchanged by what follows
         eq(allexp(as_of=HIGH), live, "as_of the import day is stable")
         json.dump({"hi": 10}, open(os.path.join(outd, "floor.json"), "w"))
+elif mode == "reimport":
+    setup(); expect(call("POST", "/_test/import", raw=doc).s == 204, "reimport")
 elif mode == "floor":
     hi = json.load(open(os.path.join(outd, "floor.json")))["hi"]
     floor_checks("after kill -9", hi)
