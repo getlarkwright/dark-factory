@@ -612,7 +612,7 @@ class Oracle:
         v = s.deps[dep]["pk"].get(a["package"])
         if v is None:
             return False
-        return any((r[0] is None or vkey(v) >= vkey(r[0])) and (r[1] is None or vkey(v) < vkey(r[1])) for r in a["ranges"])
+        return any((r["introduced"] is None or vkey(v) >= vkey(r["introduced"])) and (r["fixed"] is None or vkey(v) < vkey(r["fixed"])) for r in a["ranges"])
 
     def sync(s, day):
         s.cur = day
@@ -647,7 +647,7 @@ class Oracle:
 
     def closes(s, dep, pkg, v):
         return any(a["package"] == pkg and (dep, aid) in s.open and not any(
-            (r[0] is None or vkey(v) >= vkey(r[0])) and (r[1] is None or vkey(v) < vkey(r[1])) for r in a["ranges"])
+            (r["introduced"] is None or vkey(v) >= vkey(r["introduced"])) and (r["fixed"] is None or vkey(v) < vkey(r["fixed"])) for r in a["ranges"])
             for aid, a in s.advs.items())
 
     def validate_plan(s, day, slots, ups):
