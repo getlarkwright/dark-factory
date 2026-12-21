@@ -7,11 +7,22 @@ FEED, SCAN, OPS, T1, T2 = "feed-tok", "scan-tok", "ops-tok", "team1-tok", "team2
 SLOW = []          # requests slower than the per-request timeout
 _tl = threading.local()
 _ctr = itertools.count(1)
-KEYED = re.compile(r"^/(releases|advisories|advisories/[^/]+/exploited|deployments/[^/]+/scans|deployments/[^/]+/changes|tokens|plans)$")
+KEYED = re.compile(r"^/(releases|advisories|advisories/[^/]+/exploited|deployments/[^/]+/scans|deployments/[^/]+/changes|tokens|plans|yanks|freezes)$")
 
 
 class CheckFail(Exception):
     pass
+
+
+STRIP = bool(os.environ.get("S2STRIP"))     # run the stage-1 suite against stage 2: drop ecosystem "plain" from answers
+
+
+def _strip(x):
+    if isinstance(x, dict):
+        return {k: _strip(v) for k, v in x.items() if not (k == "ecosystem" and v == "plain")}
+    if isinstance(x, list):
+        return [_strip(v) for v in x]
+    return x
 
 
 class R:
@@ -19,6 +30,8 @@ class R:
         s.s, s.t, s.dt = status, text, dt
         try:
             s.j = json.loads(text) if text else None
+            if STRIP:
+                s.j = _strip(s.j)
         except Exception:
             s.j = None
 
