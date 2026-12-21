@@ -3,7 +3,7 @@ import sys, os, json
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import s1lib
 s1lib.BASE = sys.argv[1]
-import s2_checks, s2_world
+import s2_checks, s2_world, s2_gaps
 only = sys.argv[sys.argv.index("--only") + 1:] if "--only" in sys.argv else None
 res = s1lib.run_checks(s2_checks.REG, only)
 slow = list(s1lib.SLOW)

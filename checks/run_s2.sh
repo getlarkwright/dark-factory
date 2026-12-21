@@ -25,5 +25,8 @@ for p in $PARTS; do case $p in
  restart) echo "== restart"; S2STRIP=1 runner s1_restart.py http://svc:8080 /out/restart.json pre > $OUT/restart_pre.txt 2>&1; tail -1 $OUT/restart_pre.txt
         docker kill $SVC >/dev/null; docker start $SVC >/dev/null; wait_health
         S2STRIP=1 runner s1_restart.py http://svc:8080 /out/restart.json post > $OUT/restart_post.txt 2>&1; tail -3 $OUT/restart_post.txt;;
+ state) echo "== state: yanks, freezes, ecosystems across kill -9 and export/import"; runner s2_state.py http://svc:8080 /out/state.json pre > $OUT/state_pre.txt 2>&1; tail -1 $OUT/state_pre.txt
+        docker kill $SVC >/dev/null; docker start $SVC >/dev/null; wait_health
+        runner s2_state.py http://svc:8080 /out/state.json post > $OUT/state_post.txt 2>&1; tail -4 $OUT/state_post.txt;;
  esac; done
 echo "output in $OUT"
