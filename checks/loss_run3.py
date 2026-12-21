@@ -76,11 +76,11 @@ for seed in seeds:
     q = w.make_quarter(seed, profile=profile)
     h = w.Http(base)
     t0 = time.time()
-    world = (Base3 if mode == "base" else w.World)(q, h)
+    world = (Base3 if mode.startswith("base") else w.World)(q, h)
     res = world.play()
     t1 = time.time()
     extra = ""
-    if mode == "audit":
+    if mode.endswith("audit"):
         w.audit(world, days="all"); extra = f" audit-all-days-ok {time.time()-t1:.0f}s"
     print(mode, profile, "seed", seed, "loss", res.loss, "days", res.days, f"{t1-t0:.0f}s{extra}", flush=True)
     tot += res.loss
