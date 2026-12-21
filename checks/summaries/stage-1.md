@@ -18,3 +18,10 @@ Harness: `python -m harness run --track exposure --repo <clean clone> --stage 1 
 - Harness stage 1 on clean clone, isolated mode: pass (s1-03). Diff read: no special-cased inputs; plan replay applies journalled upgrades; running aggregates updated on open/close/exploit/criticality change.
 - Loss, world_1 seeds 1-3 (`checks/loss_run.py`, run by me): 7c90b27 222,951,335 -> a2cd157 103,156,367 (-53.7%). Matches builder's figures.
 - Planted-fault review: not yet requested.
+
+## S1-T5 (re-read gaps) on a2cd157 — all 8 items PASS
+`./checks/run_t5.sh a2cd157 t5h` (chk-t5h): t5.1 reset uniqueness/empty (18 cases, state unchanged), t5.2 unknown team (4 cases), item 3 kill -9 right after reset and right after import (state, highest day, key replays, tokens survive; again after a second kill), t5.4 20 concurrent identical retries on each of 7 endpoints (one effect, identical responses) and concurrent plans for one day (one 201, one 409), t5.5 replaced-token reuse, t5.6 slots=0 / no-window day / never-scanned deployment, t5.7 `after` on a non-existent exposure and limit=500 paging over 1,200 exposures (3 pages, each once), t5.8 same key by feed/scanner/ops.
+(Earlier T5 runs failed only because of my own check bugs: stale day, a non-id character, a tuple/list compare; fixed in the checks.)
+
+## Stage review — planted faults (a2cd157 copy outside the repo, deleted afterwards)
+Planted 10, caught 10: slots limit 1001 (plan.shape_and_bounds), exposures limit 501 (exp.param_errors), missing already_exploited (2 checks), unsorted global exposure list (8), stale_time boundary `<=` (95), overdue `>=` (exp.overdue_boundary, random world), slow plan 1.3 s at slots>=1000 (9 requests over 1 s, run exits 1), fix_by band 91 (6), window day%6 (9), idempotency memory lost on restart (restart post FAIL; functional suite alone does not catch it, the restart script does). Harness stage 1 `--mode isolated` on clean clone of a2cd157: pass (s1-03).
