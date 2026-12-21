@@ -137,7 +137,7 @@ def run_world(seed, days=12):
             cands = [t for t in o.rels[p] if (p[0], p[1], t) not in o.yanked]
             if len(cands) > 1:
                 t = rnd.choice(cands); eq_t = rnd.choice(variants(p[0], t))
-                r = yank(p[0], p[1], eq_t, day); eq(r.j["yank"]["version"], t); o.yanked.add((p[0], p[1], t))
+                r = yank(p[0], p[1], eq_t, day); eq(r.j["yank"]["version"], t); o.yanked.add((p[0], p[1], t)); o.sync(day)
         if rnd.random() < 0.5:
             dep = rnd.choice(list(o.deps)); p = rnd.choice(pkgs)
             t = rnd.choice(o.rels[p]); o.deps[dep]["pk"][p] = rnd.choice(variants(p[0], t)); push(dep, day)
@@ -149,7 +149,7 @@ def run_world(seed, days=12):
         if rnd.random() < 0.5:
             dep = rnd.choice(list(o.deps)); f = day + rnd.randint(0, 3); u = f + rnd.randint(0, 3)
             tok = OPS if rnd.random() < 0.5 else (T1 if o.deps[dep]["team_id"] == "t1" else T2)
-            freeze(dep, f, u, day, tok=tok); o.deps[dep]["frozen"].append((f, u))
+            freeze(dep, f, u, day, tok=tok); o.deps[dep]["frozen"].append((f, u)); o.sync(day)
         eq(allexp(), o.expo(), f"seed {seed} day {day} exposures before plan")
         eq(summary(), o.summary(), f"seed {seed} day {day} summary")
         slots = rnd.choice([0, 1, 2, 3, 4, 6, 1000])
