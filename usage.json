@@ -1,0 +1,24 @@
+{
+  "workspace": "/home/larkwright/df",
+  "sessions": 6,
+  "models": {
+    "claude-opus-5-5": {
+      "input": 266,
+      "cache_write": 265724,
+      "cache_read": 13641763,
+      "output": 60095,
+      "first": "2026-12-21T13:04:18.791Z",
+      "last": "2026-12-21T15:57:03.996Z",
+      "sessions": 2
+    },
+    "claude-sonnet-5-5": {
+      "input": 920,
+      "cache_write": 1204058,
+      "cache_read": 78381238,
+      "output": 546279,
+      "first": "2026-12-21T13:04:26.333Z",
+      "last": "2026-12-21T15:56:56.278Z",
+      "sessions": 4
+    }
+  }
+}
