@@ -8,5 +8,5 @@ PORT=$((20000 + RANDOM % 900))
 docker run -d --name loss-$STAGE-$C -p $PORT:8080 -e PORT=8080 lossimg-$STAGE-$C >/dev/null
 trap 'docker rm -f loss-$STAGE-$C >/dev/null 2>&1; docker rmi -f lossimg-$STAGE-$C >/dev/null 2>&1' EXIT
 for i in $(seq 1 40); do curl -sf http://127.0.0.1:$PORT/health >/dev/null && break; sleep 1; done
-SCRIPT=loss_run.py; [ "$STAGE" = 2 ] && SCRIPT=loss_run2.py
+SCRIPT=loss_run.py; [ "$STAGE" = 2 ] && SCRIPT=loss_run2.py; [ -n "${BASE:-}" ] && SCRIPT=loss_base2.py
 /home/larkwright/df/band-work/hvenv/bin/python $REPO/checks/$SCRIPT http://127.0.0.1:$PORT "$@"
