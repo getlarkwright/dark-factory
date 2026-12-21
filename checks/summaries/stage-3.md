@@ -1,0 +1,13 @@
+# Stage 3 — checker summary (updated per commit)
+
+Checks: `s3_checks.py` (requires, via incl. cycles and a random oracle, worked example, rules 3/4, as_of errors/history/semantics), `s3_import.py`
+(stage-2 export -> stage 3, as_of floor, kill -9), `s3_scale.py` (180-day quarter, as_of reads, kill -9), stage-2 and stage-1 suites on stage 3 (`S3STRIP`), `loss_run3.py`
+(world_3: service plans + as_of audit of every day; baseline = stage-3 starting policy written from the spec text), `run_s3.sh`, `run_s3_import.sh`, `run_loss3.sh`.
+
+## cd48cc6 (S3-T1, T3, T4; planner still stage 2) — informational
+T1/T3/T4 checks pass; T2 checks fail as expected; simulator as_of audit (standard seed 1, all 90 days) passes; restart to healthy 21.6 s at 180-day volume.
+
+## fc0ad8d (S3-T1..T5) — REJECT (1 of 3)
+- FAIL: plans exceed 1 s at full volume (`run_s3.sh ... scale scale3`: 6 plans of 1.03-1.61 s with slots=100 over a 180-day quarter; slots=1000 plan 0.90 s, slowest 0.98 s).
+- PASS otherwise: stage-3 checks 12/12, stage-2 on 3 42/42, stage-1 on 3 111/111, restart/state, imports (stage-1, stage-2), as_of floor survives kill -9, simulator audit all days
+  (standard seeds 1-3, shared and staggered seed 1), loss 570,542,493 -> 247,875,816 (-56.6%) standard seeds 1-3.
