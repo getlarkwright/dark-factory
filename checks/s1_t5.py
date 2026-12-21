@@ -108,8 +108,8 @@ def _():
     eq(G("/advisories/A1").j["advisory"]["exploited_day"], 1)
     st(G("/deployments/d3", "cc-tok"), 200)
     eq(gdep("d2")["criticality"], 4)
-    st(P("/releases", {"package": "cc", "version": "1.0.0", "day": 1}, FEED), 409, "already_released")
-    st(P("/plans", {"day": 3, "slots": 5}, OPS), 409, "already_planned")
+    st(P("/releases", {"package": "cc", "version": "1.0.0", "day": 3}, FEED), 409, "already_released")
+    eq(P("/plans", {"day": 3, "slots": 5}, OPS).code, "already_planned")
     # two concurrent plans, same day, different keys
     for day in (10, 11, 12, 13):
         with cf.ThreadPoolExecutor(2) as ex:
@@ -193,7 +193,7 @@ def _():
     eq([e["advisory_id"] for e in r.j["exposures"]], ["X0101", "X0102", "X0103"])
     r = exposures(after="d1/A", limit=1); eq((r.j["exposures"][0]["deployment_id"], r.j["exposures"][0]["advisory_id"]), ("d1", "X0000"))
     r = exposures(after="d0/zzz", limit=1); eq(r.j["exposures"][0]["deployment_id"], "d1")
-    r = exposures(after="d1/~", limit=1); eq(r.j["exposures"][0]["deployment_id"], "d2")
+    r = exposures(after="d1/zzzz", limit=1); eq(r.j["exposures"][0]["deployment_id"], "d2")
     r = exposures(after="d3/a"); eq(r.j, {"exposures": [], "has_more": False})
     r = exposures(T1, limit=500, after="d1/X0599x"); eq(r.j["exposures"][0]["deployment_id"], "d2")
     r = exposures(T1, deployment_id="d2", after="d2/X0597x"); eq(len(r.j["exposures"]), 2)

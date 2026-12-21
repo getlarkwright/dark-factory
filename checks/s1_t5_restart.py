@@ -38,9 +38,13 @@ elif phase == "import_pre":
     after = s1_domain.snapshot()
     expect(after == before, "state right after import differs from export source")
     json.dump({"snap": before, "replies": replies}, open(sf, "w")); print("import done, killing now")
-elif phase == "import_post":
+elif phase.startswith("import_post"):
     d = json.load(open(sf))
-    expect(s1_domain.snapshot() == d["snap"], "snapshot differs after import+kill")
+    snap = s1_domain.snapshot()
+    for k in d["snap"]:
+        if snap[k] != d["snap"][k]:
+            print("DIFF in", k, "\n  want", json.dumps(d["snap"][k])[:600], "\n  got ", json.dumps(snap[k])[:600])
+    expect(snap == d["snap"], "snapshot differs after import+kill")
     expect(summary()["day"] == 9, f"highest day after import+kill: {summary()['day']}")
     for p, b, t, k in KEYS:
         tok = "t2-moved" if False else t
