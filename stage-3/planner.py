@@ -99,9 +99,79 @@ def _signatures(svc, pk, running, aids: tuple) -> list:
     return res
 
 
-def make_plan(svc, day: int, slots: int, legacy: bool = False) -> list:
+def _broken(svc, d, moves: dict):
+    """The first requirement that does not hold once `moves` ({pk: version key}) are carried
+    out on deployment `d` together, as (holder, dep, range, ...), or None (rule 3)."""
+    run = dict(d["pkeys"])
+    run.update(moves)
+    rr = svc.rel_req
+    for pk, vk in run.items():
+        reqs = rr.get((pk, vk))
+        if not reqs:
+            continue
+        mine = pk in moves
+        for dep, (lo, hi) in reqs:
+            if mine or dep in moves:
+                v = run.get(dep)
+                if v is None or (lo is not None and v < lo) or (hi is not None and not v < hi):
+                    return pk, dep, (lo, hi)
+    return None
+
+
+def _newer(svc, d, pk, taken: dict, closing=None):
+    """Released, un-yanked versions of a package `d` runs that are newer than it, newest
+    first, as [(key, text)]."""
+    running = d["pkeys"].get(pk)
+    if running is None:
+        return []
+    gone = svc.yanked.get(pk, ())
+    return [(k, t) for k, t in reversed(svc.release_list.get(pk, ()))
+            if k > running and k not in gone]
+
+
+def _search(svc, d, base: dict, chosen: dict, limit: int, nodes: list, width, fits):
+    """Depth-first repair: add upgrades until every requirement holds. `base` are moves
+    already in the plan (not to be changed), `chosen` the ones being added. Returns the added
+    moves ({pk: (key, text)}) or None. `fits(moves)` says whether the cost is acceptable."""
+    if nodes[0] <= 0:
+        return None
+    nodes[0] -= 1
+    moves = {**base, **{p: v[0] for p, v in chosen.items()}}
+    if not fits(chosen):
+        return None
+    problem = _broken(svc, d, moves)
+    if problem is None:
+        return chosen
+    if len(chosen) >= limit:
+        return None
+    holder, dep, (lo, hi) = problem
+    options = []
+    if dep not in moves:
+        n = 0
+        for k, t in _newer(svc, d, dep, moves):
+            if (lo is None or k >= lo) and (hi is None or k < hi):
+                options.append((dep, k, t))
+                n += 1
+                if width and n >= width:
+                    break
+    if holder not in moves:
+        for n, (k, t) in enumerate(_newer(svc, d, holder, moves)):
+            if width and n >= width:
+                break
+            options.append((holder, k, t))
+    for pk, k, t in options:
+        found = _search(svc, d, base, {**chosen, pk: (k, t)}, limit, nodes, width, fits)
+        if found:
+            return found
+    return None
+
+
+def make_plan(svc, day: int, slots: int, legacy=0) -> list:
     """Upgrades of one wren/heron/crane package to one version share a slot; every plain
-    upgrade takes its own. A slot is a *unit*: (package, version) or one plain pair."""
+    upgrade takes its own. Upgrades of a deployment are carried out together, so requirements
+    of and on an upgraded package must hold (rule 3); a *bundle* is such a set of upgrades of
+    one deployment."""
+    import heapq  # pylint: disable=import-outside-toplevel
     if slots <= 0:
         return []
     prefixes: dict = {}
@@ -113,70 +183,164 @@ def make_plan(svc, day: int, slots: int, legacy: bool = False) -> list:
             p = prefixes[k] = _prefix(svc.advisories[aid], day, horizon)
         return p
 
-    pairs = []
+    advs = svc.advisories
+    info = {}          # dep -> (deployment, crit, horizon, {pk: [exposures]})
     for dep_id, dep in svc.deployments.items():
-        if day % 7 not in dep["windows"]:
+        if day % 7 not in dep["windows"] or svc.frozen(dep_id, day):
             continue
         mine = svc.dep_exp.get(dep_id)
-        if not mine or svc.frozen(dep_id, day):
+        if not mine:
             continue
         by_pkg: dict = {}
         for e in mine.values():
             by_pkg.setdefault(e["pk"], []).append(e)
-        crit = dep["criticality"]
-        horizon = max(_gap(dep["windows"], day), LOOKAHEAD)
+        info[dep_id] = (dep, dep["criticality"], max(_gap(dep["windows"], day), LOOKAHEAD),
+                        by_pkg)
+
+    def net_for(dep_id, pk, vkey):
+        """Expected loss avoided by moving `pk` of the deployment to `vkey`."""
+        dep, crit, horizon, by_pkg = info[dep_id]
+        total = 0.0
+        closed = {e["advisory_id"]: e for e in by_pkg.get(pk, ())}
+        for aid in svc.by_package.get(pk, ()):
+            adv = advs[aid]
+            now = aid in closed
+            then = svc.inside(adv, vkey)
+            if now and not then:
+                e = closed[aid]
+                s = prefix(aid, horizon)
+                k0 = min(max(e["fix_by"] + 1 - day, 0), horizon)
+                total += crit * adv["severity"] * (s[k0] + 5 * (s[horizon] - s[k0]))
+            elif then and not now:
+                total -= crit * adv["severity"] * prefix(aid, horizon)[horizon]
+        return total
+
+    def unit_of(dep_id, pk, vkey):
+        return (pk, vkey) if pk[0] != "plain" else (pk, dep_id)
+
+    def make_fits(dep_id, base, used, budget):
+        def fits(chosen):
+            new = {unit_of(dep_id, p, v[0]) for p, v in chosen.items()}
+            return len(new - used) <= budget
+        return fits
+
+    # ---- candidate bundles -----------------------------------------------------------
+    cands = []   # (value, frozenset(units), dep_id, {pk: (vkey, text)})
+    for dep_id, (dep, crit, horizon, by_pkg) in info.items():
         for pk, exps in by_pkg.items():
             running = dep["pkeys"][pk]
             aids = tuple(sorted(e["advisory_id"] for e in exps))
             sigs = _signatures(svc, pk, running, aids)
-            if not sigs:
-                continue
-            gain = {}
-            for e in exps:
-                aid = e["advisory_id"]
-                s = prefix(aid, horizon)
-                k0 = min(max(e["fix_by"] + 1 - day, 0), horizon)
-                gain[aid] = crit * svc.advisories[aid]["severity"] * (
-                    s[k0] + 5 * (s[horizon] - s[k0]))
-            nets = []
-            for closed, opened, _nk, _nt, _members in sigs:
-                net = 0.0
-                for a in closed:
-                    net += gain[a]
-                for a in opened:
-                    net -= crit * svc.advisories[a]["severity"] * prefix(a, horizon)[horizon]
-                nets.append(net)
-            best = max(range(len(sigs)), key=lambda i: (nets[i], sigs[i][2]))
-            pairs.append((dep_id, pk, sigs, nets, best))
+            best = None
+            for closed, opened, _nk, _nt, members in sigs:
+                for vkey in sorted(members, reverse=True):
+                    if _broken(svc, dep, {pk: vkey}) is None:
+                        found = {pk: (vkey, members[vkey])}
+                        break
+                else:
+                    nodes = [60]
+                    found = _search(svc, dep, {}, {pk: max(members.items())[:1] + ()}
+                                    if False else {pk: (max(members), members[max(members)])},
+                                    3, nodes, 3, lambda c: True)
+                if not found:
+                    continue
+                val = sum(net_for(dep_id, p, v[0]) for p, v in found.items())
+                if best is None or val > best[0]:
+                    best = (val, found)
+            if best is not None:
+                units = frozenset(unit_of(dep_id, p, v[0]) for p, v in best[1].items())
+                cands.append((best[0], units, dep_id, best[1]))
 
-    units: dict = {}
-    for i, (dep_id, pk, sigs, nets, best) in enumerate(pairs):
-        ukey = (pk, sigs[best][2]) if pk[0] != "plain" else (pk, dep_id)
-        u = units.get(ukey)
-        if u is None:
-            u = units[ukey] = [0.0, []]
-        u[0] += nets[best]
-        u[1].append(i)
-    order = sorted(units.items(), key=lambda kv: (-kv[1][0], kv[0][0], str(kv[0][1])))
-    chosen = order[:slots]
-    out, taken, versions = [], set(), {}
-    for ukey, (_value, members) in chosen:
-        for i in sorted(members, key=lambda j: pairs[j][0]):
-            dep_id, pk, sigs, nets, best = pairs[i]
-            out.append((dep_id, pk, sigs[best][3]))
-            taken.add(i)
-        if ukey[0][0] != "plain":
-            versions.setdefault(ukey[0], []).append(ukey[1])
-    # pairs left out may still join a chosen version of their package at no cost
-    for i, (dep_id, pk, sigs, nets, _best) in enumerate(pairs):
-        if i in taken or pk not in versions:
+    # ---- choose by value per slot ----------------------------------------------------
+    supers: dict = {}
+    for val, units, dep_id, moves in cands:
+        sup = supers.setdefault(units, [0.0, []])
+        sup[0] += val
+        sup[1].append((dep_id, moves))
+    chosen_units: set = set()
+    plan: dict = {}              # dep -> {pk: (vkey, text)}
+    out = []
+    index: dict = {}
+    for units in supers:
+        for u in units:
+            index.setdefault(u, []).append(units)
+    heap, stamp = [], {}
+
+    def push(units):
+        sup = supers[units]
+        marginal = len(units - chosen_units)
+        stamp[units] = stamp.get(units, 0) + 1
+        ratio = sup[0] / marginal if marginal else float("inf")
+        heapq.heappush(heap, (-ratio if ratio != float("inf") else -1e300 + sup[0] * 0,
+                              sorted(map(str, units)), stamp[units], units))
+
+    for units in supers:
+        push(units)
+    done_supers: set = set()
+    while heap and len(chosen_units) < slots:
+        _, _, st, units = heapq.heappop(heap)
+        if units in done_supers or st != stamp[units]:
             continue
-        pick = None
-        for vkey in versions[pk]:
-            for j, sig in enumerate(sigs):
-                if vkey in sig[4] and (pick is None or nets[j] > pick[0]):
-                    pick = (nets[j], sig[4][vkey])
-        if pick is not None:
-            out.append((dep_id, pk, pick[1]))
-    return [{"deployment_id": d, "ecosystem": pk[0], "package": pk[1], "version": v}
-            for d, pk, v in out]
+        marginal = len(units - chosen_units)
+        if len(chosen_units) + marginal > slots:
+            continue
+        done_supers.add(units)
+        for dep_id, moves in sorted(supers[units][1], key=lambda m: m[0]):
+            cur = plan.get(dep_id, {})
+            if set(cur) & set(moves):
+                continue
+            both = {**{p: v[0] for p, v in cur.items()}, **{p: v[0] for p, v in moves.items()}}
+            if cur and _broken(svc, info[dep_id][0], both) is not None:
+                continue
+            plan.setdefault(dep_id, {}).update(moves)
+            for p, v in moves.items():
+                chosen_units.add(unit_of(dep_id, p, v[0]))
+        for u in units:
+            for other in index[u]:
+                if other not in done_supers:
+                    push(other)
+
+    # ---- fill: any bundle that fits the slots left (rule 4) ------------------------------
+    if len(chosen_units) < slots:
+        pending = []
+        for dep_id, (dep, crit, horizon, by_pkg) in info.items():
+            for pk, exps in by_pkg.items():
+                for e in exps:
+                    pending.append((dep_id, pk, e))
+        budget_nodes = [4000]
+        progress = True
+        failed: set = set()
+        while progress and len(chosen_units) < slots and budget_nodes[0] > 0:
+            progress = False
+            for dep_id, pk, e in pending:
+                if len(chosen_units) >= slots or budget_nodes[0] <= 0:
+                    break
+                cur = plan.get(dep_id, {})
+                if pk in cur or (dep_id, pk, tuple(sorted((p, v[0]) for p, v in cur.items()))) \
+                        in failed:
+                    continue
+                dep = info[dep_id][0]
+                base = {p: v[0] for p, v in cur.items()}
+                adv = advs[e["advisory_id"]]
+                running = dep["pkeys"][pk]
+                targets = [(k, t) for k, t in _newer(svc, dep, pk, base)
+                           if not svc.inside(adv, k)]
+                found = None
+                fits = make_fits(dep_id, base, chosen_units, slots - len(chosen_units))
+                for k, t in targets:
+                    found = _search(svc, dep, base, {pk: (k, t)}, 6, budget_nodes, 0, fits)
+                    if found:
+                        break
+                if not found:
+                    failed.add((dep_id, pk, tuple(sorted((p, v[0]) for p, v in cur.items()))))
+                    continue
+                for p, v in found.items():
+                    chosen_units.add(unit_of(dep_id, p, v[0]))
+                plan.setdefault(dep_id, {}).update(found)
+                progress = True
+
+    for dep_id in sorted(plan):
+        for pk in sorted(plan[dep_id]):
+            out.append({"deployment_id": dep_id, "ecosystem": pk[0], "package": pk[1],
+                        "version": plan[dep_id][pk][1]})
+    return out
