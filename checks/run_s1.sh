@@ -24,6 +24,10 @@ START=$(date +%s); wait_health || exit 4; echo "start-to-healthy wall: $(( $(dat
 echo "== outbound network check"; docker exec $SVC sh -c 'getent hosts example.com >/dev/null 2>&1 && echo DNS-RESOLVES || echo no-dns; (command -v wget >/dev/null && wget -q -T3 -O- http://1.1.1.1 >/dev/null 2>&1 && echo OUTBOUND-OK) || echo no-outbound' 2>&1 | tail -2
 echo "== functional"; runner s1_run.py http://svc:8080 /out/functional.json > $OUT/functional.txt 2>&1; echo "exit $?"; tail -3 $OUT/functional.txt; grep -E '^(FAIL|WARN)' $OUT/functional.txt | head -40
 echo "== scale"; runner s1_scale.py http://svc:8080 /out/scale.json > $OUT/scale.txt 2>&1; echo "exit $?"; tail -12 $OUT/scale.txt
+echo "== restart at full volume (state left by the scale run), must be healthy within 60 s"
+docker kill $SVC >/dev/null; S=$(date +%s.%N); docker start $SVC >/dev/null
+for i in $(seq 1 300); do docker run --rm --network $NET python:3.12-slim python -I -c "import urllib.request,sys;sys.exit(0 if urllib.request.urlopen('http://svc:8080/health',timeout=2).status==200 else 1)" 2>/dev/null && break; done
+echo "full-volume restart to healthy: $(echo "$(date +%s.%N) - $S" | bc) s (limit 60 s)" | tee $OUT/restart_time.txt
 echo "== restart (kill -9, no shutdown)"
 runner s1_restart.py http://svc:8080 /out/restart.json pre > $OUT/restart_pre.txt 2>&1; tail -2 $OUT/restart_pre.txt
 docker kill $SVC >/dev/null; docker start $SVC >/dev/null; wait_health

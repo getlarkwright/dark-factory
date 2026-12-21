@@ -59,11 +59,11 @@ tm("import", lambda: st(call("POST", "/_test/import", raw=ex.t), 204))
 ok((summary(), allexp()) == before, "state differs after import at scale")
 # 60 days of daily plans
 t0 = time.time(); mx = 0
-for d in range(8, 68):
+for d in range(8, 188):
     r = P("/plans", {"day": d, "slots": 100}, OPS); st(r, 201); mx = max(mx, r.dt)
     for u in r.j["plan"]["upgrades"][:20]:
         pass
-T["60 daily plans"] = round(time.time() - t0, 2); print("slowest plan", mx)
+T["180 daily plans (slots 100)"] = round(time.time() - t0, 2); print("slowest plan", mx)
 print(json.dumps(T)); print("slow >1s:", SLOW[:10])
 json.dump({"timings": T, "slow": SLOW}, open(sys.argv[2], "w"))
 sys.exit(1 if SLOW else 0)
