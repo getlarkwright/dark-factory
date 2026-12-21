@@ -20,10 +20,14 @@ every deployment in the same position; losses use per-advisory prefix sums.
 from __future__ import annotations
 
 import math
+import time
 
 LOOKAHEAD = 5        # days of loss counted at least, whatever the next window is
 EXPLOIT_MEAN = 10.0  # mean days from publication to exploitation of an exploited advisory
 CACHE_LIMIT = 200000
+SEARCH_BUDGET = 0.10  # seconds a plan may spend on repair searches in the candidate phase
+CANDIDATE_BUDGET = 0.25  # seconds for building candidates at all
+FILL_BUDGET = 0.15   # further seconds for the exact fill
 
 
 def _p_exploited_by(adv, day: int, t: int) -> float:
@@ -99,22 +103,44 @@ def _signatures(svc, pk, running, aids: tuple) -> list:
     return res
 
 
+_USERS: dict = {}   # deployment id -> {package: [(holder, its requirement range)]}; per plan
+
+
+def _users(svc, d):
+    """For a deployment: which running packages require each package, at what range."""
+    u = _USERS.get(id(d))
+    if u is None:
+        u = _USERS[id(d)] = {}
+        rr = svc.rel_req
+        for pk, vk in d["pkeys"].items():
+            for dep, rng in rr.get((pk, vk), ()):
+                u.setdefault(dep, []).append((pk, rng))
+    return u
+
+
+def _holds(v, rng):
+    lo, hi = rng
+    return v is not None and (lo is None or not v < lo) and (hi is None or v < hi)
+
+
 def _broken(svc, d, moves: dict):
     """The first requirement that does not hold once `moves` ({pk: version key}) are carried
-    out on deployment `d` together, as (holder, dep, range, ...), or None (rule 3)."""
-    run = dict(d["pkeys"])
-    run.update(moves)
+    out on deployment `d` together, as (holder, dep, range), or None (rule 3): a requirement
+    of a moved package, or on a moved package."""
+    run = d["pkeys"]
     rr = svc.rel_req
-    for pk, vk in run.items():
-        reqs = rr.get((pk, vk))
-        if not reqs:
-            continue
-        mine = pk in moves
-        for dep, (lo, hi) in reqs:
-            if mine or dep in moves:
+    for pk, vk in moves.items():
+        for dep, rng in rr.get((pk, vk), ()):
+            v = moves.get(dep)
+            if v is None:
                 v = run.get(dep)
-                if v is None or (lo is not None and v < lo) or (hi is not None and not v < hi):
-                    return pk, dep, (lo, hi)
+            if not _holds(v, rng):
+                return pk, dep, rng
+    users = _users(svc, d)
+    for dep in moves:
+        for holder, rng in users.get(dep, ()):
+            if holder not in moves and not _holds(moves[dep], rng):
+                return holder, dep, rng
     return None
 
 
@@ -133,7 +159,7 @@ def _search(svc, d, base: dict, chosen: dict, limit: int, nodes: list, width, fi
     """Depth-first repair: add upgrades until every requirement holds. `base` are moves
     already in the plan (not to be changed), `chosen` the ones being added. Returns the added
     moves ({pk: (key, text)}) or None. `fits(moves)` says whether the cost is acceptable."""
-    if nodes[0] <= 0:
+    if nodes[0] <= 0 or time.monotonic() > nodes[1]:
         return None
     nodes[0] -= 1
     moves = {**base, **{p: v[0] for p, v in chosen.items()}}
@@ -174,6 +200,8 @@ def make_plan(svc, day: int, slots: int, legacy=0) -> list:
     import heapq  # pylint: disable=import-outside-toplevel
     if slots <= 0:
         return []
+    t0 = time.monotonic()
+    _USERS.clear()
     prefixes: dict = {}
 
     def prefix(aid, horizon):
@@ -226,8 +254,14 @@ def make_plan(svc, day: int, slots: int, legacy=0) -> list:
 
     # ---- candidate bundles -----------------------------------------------------------
     cands = []   # (value, frozenset(units), dep_id, {pk: (vkey, text)})
+    out_of_time = False
     for dep_id, (dep, crit, horizon, by_pkg) in info.items():
+        if out_of_time:
+            break
         for pk, exps in by_pkg.items():
+            if time.monotonic() - t0 > CANDIDATE_BUDGET:
+                out_of_time = True
+                break
             running = dep["pkeys"][pk]
             aids = tuple(sorted(e["advisory_id"] for e in exps))
             sigs = _signatures(svc, pk, running, aids)
@@ -238,7 +272,9 @@ def make_plan(svc, day: int, slots: int, legacy=0) -> list:
                         found = {pk: (vkey, members[vkey])}
                         break
                 else:
-                    nodes = [60]
+                    if time.monotonic() - t0 > SEARCH_BUDGET:
+                        continue
+                    nodes = [60, t0 + SEARCH_BUDGET]
                     found = _search(svc, dep, {}, {pk: max(members.items())[:1] + ()}
                                     if False else {pk: (max(members), members[max(members)])},
                                     3, nodes, 3, lambda c: True)
@@ -307,13 +343,15 @@ def make_plan(svc, day: int, slots: int, legacy=0) -> list:
             for pk, exps in by_pkg.items():
                 for e in exps:
                     pending.append((dep_id, pk, e))
-        budget_nodes = [4000]
+        budget_nodes = [4000, time.monotonic() + FILL_BUDGET]
         progress = True
         failed: set = set()
-        while progress and len(chosen_units) < slots and budget_nodes[0] > 0:
+        while progress and len(chosen_units) < slots and budget_nodes[0] > 0 \
+                and time.monotonic() < budget_nodes[1]:
             progress = False
             for dep_id, pk, e in pending:
-                if len(chosen_units) >= slots or budget_nodes[0] <= 0:
+                if len(chosen_units) >= slots or budget_nodes[0] <= 0 \
+                        or time.monotonic() > budget_nodes[1]:
                     break
                 cur = plan.get(dep_id, {})
                 if pk in cur or (dep_id, pk, tuple(sorted((p, v[0]) for p, v in cur.items()))) \
