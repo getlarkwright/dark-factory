@@ -28,6 +28,7 @@ echo "== restart at full volume (state left by the scale run), must be healthy w
 docker kill $SVC >/dev/null; S=$(date +%s.%N); docker start $SVC >/dev/null
 for i in $(seq 1 300); do docker run --rm --network $NET python:3.12-slim python -I -c "import urllib.request,sys;sys.exit(0 if urllib.request.urlopen('http://svc:8080/health',timeout=2).status==200 else 1)" 2>/dev/null && break; done
 echo "full-volume restart to healthy: $(echo "$(date +%s.%N) - $S" | bc) s (limit 60 s)" | tee $OUT/restart_time.txt
+runner s1_verify_scale.py http://svc:8080 /out/scale.json.state | tee $OUT/verify_scale.txt
 echo "== restart (kill -9, no shutdown)"
 runner s1_restart.py http://svc:8080 /out/restart.json pre > $OUT/restart_pre.txt 2>&1; tail -2 $OUT/restart_pre.txt
 docker kill $SVC >/dev/null; docker start $SVC >/dev/null; wait_health

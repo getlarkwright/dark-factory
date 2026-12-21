@@ -64,6 +64,10 @@ for d in range(8, 188):
     for u in r.j["plan"]["upgrades"][:20]:
         pass
 T["180 daily plans (slots 100)"] = round(time.time() - t0, 2); print("slowest plan", mx)
+import hashlib
+_ex = call("GET", "/_test/export").t
+json.dump({"summary": summary(), "exp": hashlib.md5(json.dumps(allexp()).encode()).hexdigest(), "export": hashlib.md5(_ex.encode()).hexdigest(),
+           "plan_dup": [P("/plans", {"day": d, "slots": 1}, OPS).code for d in (8, 100, 187)]}, open(sys.argv[2] + ".state", "w"))
 print(json.dumps(T)); print("slow >1s:", SLOW[:10])
 json.dump({"timings": T, "slow": SLOW}, open(sys.argv[2], "w"))
 sys.exit(1 if SLOW else 0)
