@@ -40,7 +40,7 @@ elif phase == "import_pre":
     json.dump({"snap": before, "replies": replies}, open(sf, "w")); print("import done, killing now")
 elif phase.startswith("import_post"):
     d = json.load(open(sf))
-    snap = s1_domain.snapshot()
+    snap = json.loads(json.dumps(s1_domain.snapshot()))
     for k in d["snap"]:
         if snap[k] != d["snap"][k]:
             print("DIFF in", k, "\n  want", json.dumps(d["snap"][k])[:600], "\n  got ", json.dumps(snap[k])[:600])
@@ -53,5 +53,5 @@ elif phase.startswith("import_post"):
     expect(call("GET", "/deployments/d3", tok="t2-moved").s == 200 and call("GET", "/deployments/d3", tok=T2).s == 401, "team token replacement lost")
     expect(P("/deployments/d1/scans", {"day": 9, "packages": []}, "scan-moved").s == 200 and P("/deployments/d1/scans", {"day": 9, "packages": []}, SCAN).s == 401, "scanner token replacement lost")
     expect(P("/releases", {"package": "q", "version": "1.0.0", "day": 8}, FEED).s == 409, "highest day lost")
-    expect(P("/plans", {"day": 9, "slots": 1}, OPS).s == 201, "service unusable")
+    expect(P("/plans", {"day": 9, "slots": 1}, OPS).s == (201 if phase == "import_post" else 409), "service unusable / plan 9 not remembered")
 print("T5RESTART", phase, "FAIL" if fails else "PASS"); sys.exit(1 if fails else 0)
