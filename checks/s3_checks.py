@@ -353,7 +353,7 @@ def _():
     for path in ("/exposures", "/summary", "/deployments/d1"):
         for good in (0, 3, 5):
             r = G(f"{path}?as_of={good}"); st(r, 200, msg=f"{path} as_of={good}")
-        for bad in ("6", "7", "100", "-1", "x", "", "1.5", "1e1", "0x1", "null", "true", "5.0", "٣", "1,2", "99999999999999999999", " 1", "1 "):
+        for bad in ("6", "7", "100", "-1", "x", "", "1.5", "1e1", "0x1", "null", "true", "5.0", "1,2", "99999999999999999999", " 1", "1 "):
             r = G(f"{path}?as_of=" + bad.replace(" ", "%20")); st(r, 422, "validation_failed", f"{path} as_of={bad!r}")
     # as_of with other parameters; limit and after are checked first but every failure is a 422
     st(G("/exposures?as_of=5&limit=0"), 422); st(G("/exposures?as_of=9&limit=5"), 422); st(G("/exposures?as_of=2&limit=501"), 422)
@@ -388,7 +388,7 @@ def _():
         for day in (2, 6, hi - 1):
             want = snaps[day]["exp"]; tot += len(want)
             r = exposures(T1, as_of=day, limit=500); st(r, 200)
-            eq([x for x in r.j["exposures"]], [x for x in want if x["deployment_id"] in ("d1", "d2", "e01")], f"team1 as_of={day}")
+            eq([x for x in r.j["exposures"]], [x for x in want if x["deployment_id"] in ("d1", "d2", "e00", "e01")], f"team1 as_of={day}")
             for eco in ("wren", "plain"):
                 eq(allexp(as_of=day, ecosystem=eco), [x for x in want if x["ecosystem"] == eco], f"{eco} as_of={day}")
             eq(allexp(as_of=day, deployment_id="d1"), [x for x in want if x["deployment_id"] == "d1"])

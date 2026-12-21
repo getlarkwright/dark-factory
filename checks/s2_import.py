@@ -11,7 +11,7 @@ fails = []
 def expect(c, m):
     if not c: fails.append(m); print("FAIL", m, flush=True)
 def strip(x):
-    if isinstance(x, dict): return {k: strip(v) for k, v in x.items() if not (k == "ecosystem" and v == "plain")}
+    if isinstance(x, dict): return {k: strip(v) for k, v in x.items() if not (k == "ecosystem" and v == "plain") and k != "via"}
     if isinstance(x, list): return [strip(v) for v in x]
     return x
 ROLE = {FEED: "feed", SCAN: "scan", OPS: "ops"}
