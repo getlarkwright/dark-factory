@@ -1,18 +1,18 @@
 """Exposure service: state, validation and request handling (no HTTP, no disk)."""
 from __future__ import annotations
 
-import functools
 import json
 import re
 from bisect import insort
 
 import exposures
 import planner
+import versions
 
 ID_RE = re.compile(r"[A-Za-z0-9_.:-]{1,64}")
 NAME_RE = re.compile(r"[a-z0-9][a-z0-9-]{0,63}")
-VER_RE = re.compile(r"(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})")
 ROLES = ("feed", "scanner", "ops")
+ECOSYSTEMS = versions.ECOSYSTEMS
 
 
 class Refusal(Exception):
@@ -53,21 +53,18 @@ def v_day(x):
     return x
 
 
-@functools.lru_cache(maxsize=None)
-def _vtuple(text: str):
-    m = VER_RE.fullmatch(text)
-    return tuple(int(p) for p in m.groups()) if m else None
+def v_ecosystem(body):
+    eco = body.get("ecosystem", "plain")
+    if type(eco) is not str or eco not in ECOSYSTEMS:
+        bad("unknown ecosystem")
+    return eco
 
 
-def vt(text: str):
-    """Version text -> comparable tuple (already validated text)."""
-    return _vtuple(text)
-
-
-def v_version(x):
-    if type(x) is not str or _vtuple(x) is None:
+def v_version(eco, x):
+    k = versions.key(eco, x)
+    if k is None:
         bad("not a version")
-    return x
+    return k
 
 
 def v_package(x):
@@ -101,21 +98,21 @@ def v_token(x):
     return x
 
 
-def v_ranges(x):
+def v_ranges(eco, x):
+    """Ranges as published, and the same with bounds as comparable keys."""
     if type(x) is not list or not 1 <= len(x) <= 10:
         bad("ranges must hold 1 to 10 ranges")
-    out = []
+    out, keyed = [], []
     for r in x:
         fields(r, ("introduced", "fixed"), what="range")
         lo, hi = r["introduced"], r["fixed"]
-        if lo is not None:
-            v_version(lo)
-        if hi is not None:
-            v_version(hi)
-        if lo is not None and hi is not None and not vt(lo) < vt(hi):
+        klo = v_version(eco, lo) if lo is not None else None
+        khi = v_version(eco, hi) if hi is not None else None
+        if klo is not None and khi is not None and not klo < khi:
             bad("introduced must be older than fixed")
         out.append({"introduced": lo, "fixed": hi})
-    return out
+        keyed.append((klo, khi))
+    return out, keyed
 
 
 def parse_reset(body):
@@ -159,21 +156,26 @@ def parse_reset(body):
 # --- routes -------------------------------------------------------------------------------------
 
 # (method, pattern, name, callers allowed, needs Idempotency-Key)
-ALL = ("feed", "scanner", "team", "ops")
 ROUTES = [
     ("POST", r"/tokens", "tokens", ("ops",), True),
     ("POST", r"/releases", "releases", ("feed",), True),
+    ("POST", r"/yanks", "yanks", ("feed",), True),
     ("POST", r"/advisories", "advisories", ("feed",), True),
     ("POST", r"/advisories/([^/]+)/exploited", "exploited", ("feed",), True),
     ("GET", r"/advisories/([^/]+)", "get_advisory", ("ops",), False),
     ("POST", r"/deployments/([^/]+)/scans", "scans", ("scanner",), True),
     ("POST", r"/deployments/([^/]+)/changes", "changes", ("ops",), True),
     ("GET", r"/deployments/([^/]+)", "get_deployment", ("team", "ops"), False),
+    ("POST", r"/freezes", "freezes", ("team", "ops"), True),
     ("GET", r"/exposures", "get_exposures", ("team", "ops"), False),
     ("GET", r"/summary", "get_summary", ("ops",), False),
     ("POST", r"/plans", "plans", ("ops",), True),
 ]
 ROUTES = [(m, re.compile(p), n, a, k) for m, p, n, a, k in ROUTES]
+
+
+def _no_constant(name):
+    raise ValueError(name)
 
 
 class Service(exposures.ExposureMixin):
@@ -184,6 +186,7 @@ class Service(exposures.ExposureMixin):
                           "scanner_token": None, "ops_token": None}
         self.reset_body = reset
         self.highest = 0
+        self.legacy = False           # render stage-1 shaped responses (stage-1 import)
         self.tokens: dict[str, tuple] = {}
         self.current: dict[str, str] = {}
         self.ever: set[str] = set()
@@ -201,12 +204,15 @@ class Service(exposures.ExposureMixin):
             self.deployments[d["deployment_id"]] = {
                 "deployment_id": d["deployment_id"], "team_id": d["team_id"],
                 "criticality": d["criticality"], "windows": list(d["windows"]),
-                "packages": {}, "last_scan_day": None}
-        self.releases: dict[str, set] = {}
-        self.release_list: dict[str, list] = {}      # package -> sorted [(tuple, text)]
+                "packages": {}, "pkeys": {}, "last_scan_day": None}
+        self.releases: dict[tuple, dict] = {}        # pk -> {version key: text as released}
+        self.release_list: dict[tuple, list] = {}    # pk -> sorted [(key, text)]
+        self.yanked: dict[tuple, set] = {}           # pk -> {version keys}
+        self.pkg_rev: dict[tuple, int] = {}          # pk -> changes to its releases/advisories
         self.advisories: dict[str, dict] = {}
-        self.by_package: dict[str, list] = {}
-        self.running: dict[str, set] = {}            # package -> deployments running it
+        self.by_package: dict[tuple, list] = {}      # pk -> [advisory ids]
+        self.running: dict[tuple, set] = {}          # pk -> deployments running it
+        self.freezes: dict[str, list] = {}           # deployment -> [(from, until)]
         self.plans: dict[int, dict] = {}
         self.idem: dict[tuple, tuple] = {}
         self.log: list[dict] = []                    # recorded requests, for export
@@ -218,11 +224,23 @@ class Service(exposures.ExposureMixin):
         self.tokens[token] = (kind, team_id)
         self.ever.add(token)
 
+    def _rev(self, pk):
+        self.pkg_rev[pk] = self.pkg_rev.get(pk, 0) + 1
+
+    def pkg(self, pk, **rest) -> dict:
+        """A record naming a package: ecosystem beside the package name."""
+        out = {} if self.legacy else {"ecosystem": pk[0]}
+        out["package"] = pk[1]
+        out.update(rest)
+        return out
+
     # ---- dispatch ----------------------------------------------------------------------------
 
-    def handle(self, method: str, path: str, query: list, authz, key_header, raw: bytes):
+    def handle(self, method: str, path: str, query: list, authz, key_header, raw: bytes,
+               fixed: bytes | None = None):
         """Returns (status, body bytes, entry or None). Raises Refusal for refusals that are
-        not recorded (everything up to the repeated-key check)."""
+        not recorded (everything up to the repeated-key check). `fixed` is the response a
+        journalled request had when it was first answered."""
         spec, groups = self._match(method, path)
         name, allowed, keyed = spec[2], spec[3], spec[4]
         caller = self._auth(authz)
@@ -245,21 +263,26 @@ class Service(exposures.ExposureMixin):
             if seen[0] == path and seen[1] == canon:
                 return seen[2], seen[3], None
             raise Refusal(409, "idempotency_key_reuse", "key used for a different request")
+        upgrades = None
         try:
             if data["day"] < self.highest:
                 raise Refusal(409, "stale_time", "day is older than the highest accepted day")
             status, obj = getattr(self, f"run_{name}")(caller, ctx, data)
             out = dumps(obj)
+            if name == "plans":
+                upgrades = obj["plan"]["upgrades"]
         except Refusal as r:
             status, out = r.status, dumps({"error": {"code": r.code, "message": r.message}})
         else:
             if status in (200, 201):
                 self.highest = max(self.highest, data["day"])
+        if fixed is not None:
+            out = fixed
         self.idem[(ckey, key)] = (path, canon, status, out)
         entry = {"t": authz[7:] if authz else "", "m": method, "p": path, "k": key,
-                 "b": body, "s": status}
-        if name == "plans" and status == 201:
-            entry["u"] = json.loads(out)["plan"]["upgrades"]
+                 "b": body, "s": status, "r": out.decode("utf-8")}
+        if upgrades is not None:
+            entry["u"] = upgrades
         self.log.append(entry)
         return status, out, entry
 
@@ -366,53 +389,76 @@ class Service(exposures.ExposureMixin):
         self.current[key] = data["token"]
         return 200, {"token": answer}
 
-    # ---- releases ------------------------------------------------------------------------------
+    # ---- releases and yanks ----------------------------------------------------------------------
 
     def parse_releases(self, ctx, body):
-        fields(body, ("package", "version", "day"))
-        return {"package": v_package(body["package"]), "version": v_version(body["version"]),
+        fields(body, ("package", "version", "day"), ("ecosystem",))
+        eco = v_ecosystem(body)
+        name = v_package(body["package"])
+        key = v_version(eco, body["version"])
+        return {"pk": (eco, name), "version": body["version"], "vkey": key,
                 "day": v_day(body["day"])}
 
     def run_releases(self, caller, ctx, data):
-        pkg, ver = data["package"], data["version"]
-        have = self.releases.setdefault(pkg, set())
-        if ver in have:
+        pk, ver, vkey = data["pk"], data["version"], data["vkey"]
+        have = self.releases.setdefault(pk, {})
+        if vkey in have:
             raise Refusal(409, "already_released", "already released")
-        have.add(ver)
-        insort(self.release_list.setdefault(pkg, []), (vt(ver), ver))
-        return 201, {"release": {"package": pkg, "version": ver, "day": data["day"]}}
+        have[vkey] = ver
+        insort(self.release_list.setdefault(pk, []), (vkey, ver))
+        self._rev(pk)
+        return 201, {"release": self.pkg(pk, version=ver, day=data["day"])}
+
+    def parse_yanks(self, ctx, body):
+        return self.parse_releases(ctx, body)
+
+    def run_yanks(self, caller, ctx, data):
+        pk, vkey = data["pk"], data["vkey"]
+        text = self.releases.get(pk, {}).get(vkey)
+        if text is None:
+            raise Refusal(409, "unknown_release", "not released")
+        gone = self.yanked.setdefault(pk, set())
+        if vkey in gone:
+            raise Refusal(409, "already_yanked", "already yanked")
+        gone.add(vkey)
+        self._rev(pk)
+        return 200, {"yank": self.pkg(pk, version=text, day=data["day"])}
 
     # ---- advisories ----------------------------------------------------------------------------
 
     def parse_advisories(self, ctx, body):
-        fields(body, ("advisory_id", "package", "ranges", "severity", "likelihood", "day"))
+        fields(body, ("advisory_id", "package", "ranges", "severity", "likelihood", "day"),
+               ("ecosystem",))
+        eco = v_ecosystem(body)
         sev, lik = body["severity"], body["likelihood"]
         if not is_int(sev) or not 0 <= sev <= 100:
             bad("severity must be an integer from 0 to 100")
         if not is_int(lik) or not 0 <= lik <= 1000:
             bad("likelihood must be an integer from 0 to 1000")
+        ranges, keyed = v_ranges(eco, body["ranges"])
         return {"advisory_id": v_id(body["advisory_id"], "advisory_id"),
-                "package": v_package(body["package"]), "ranges": v_ranges(body["ranges"]),
+                "pk": (eco, v_package(body["package"])), "ranges": ranges, "rt": keyed,
                 "severity": sev, "likelihood": lik, "day": v_day(body["day"])}
 
     def run_advisories(self, caller, ctx, data):
         if data["advisory_id"] in self.advisories:
             raise Refusal(409, "already_exists", "advisory exists")
-        adv = {"advisory_id": data["advisory_id"], "package": data["package"],
-               "ranges": data["ranges"], "severity": data["severity"],
+        adv = {"advisory_id": data["advisory_id"], "pk": data["pk"],
+               "ranges": data["ranges"], "_rt": data["rt"], "severity": data["severity"],
                "likelihood": data["likelihood"], "published_day": data["day"],
                "exploited_day": None}
         self.advisories[adv["advisory_id"]] = adv
-        self.by_package.setdefault(adv["package"], []).append(adv["advisory_id"])
+        self.by_package.setdefault(adv["pk"], []).append(adv["advisory_id"])
+        self._rev(adv["pk"])
         self.on_advisory(adv, data["day"])
         return 201, {"advisory": self.advisory_view(adv)}
 
-    @staticmethod
-    def advisory_view(adv):
-        return {"advisory_id": adv["advisory_id"], "package": adv["package"],
-                "ranges": adv["ranges"], "severity": adv["severity"],
-                "likelihood": adv["likelihood"], "published_day": adv["published_day"],
-                "exploited_day": adv["exploited_day"]}
+    def advisory_view(self, adv):
+        out = {"advisory_id": adv["advisory_id"]}
+        out.update(self.pkg(adv["pk"], ranges=adv["ranges"], severity=adv["severity"],
+                            likelihood=adv["likelihood"], published_day=adv["published_day"],
+                            exploited_day=adv["exploited_day"]))
+        return out
 
     def parse_exploited(self, ctx, body):
         fields(body, ("day",))
@@ -429,12 +475,11 @@ class Service(exposures.ExposureMixin):
 
     # ---- deployments ---------------------------------------------------------------------------
 
-    @staticmethod
-    def deployment_view(d):
+    def deployment_view(self, d):
         return {"deployment_id": d["deployment_id"], "team_id": d["team_id"],
                 "criticality": d["criticality"], "windows": list(d["windows"]),
-                "packages": [{"package": p, "version": v}
-                             for p, v in sorted(d["packages"].items())],
+                "packages": [self.pkg(pk, version=d["packages"][pk])
+                             for pk in sorted(d["packages"])],
                 "last_scan_day": d["last_scan_day"]}
 
     def run_get_deployment(self, caller, d, data):
@@ -446,24 +491,26 @@ class Service(exposures.ExposureMixin):
             bad("packages must be a list")
         packages, seen = [], set()
         for p in body["packages"]:
-            fields(p, ("package", "version"), what="package entry")
-            v_package(p["package"])
-            v_version(p["version"])
-            if p["package"] in seen:
+            fields(p, ("package", "version"), ("ecosystem",), what="package entry")
+            eco = v_ecosystem(p)
+            pk = (eco, v_package(p["package"]))
+            vkey = v_version(eco, p["version"])
+            if pk in seen:
                 bad("package listed twice")
-            seen.add(p["package"])
-            packages.append((p["package"], p["version"]))
+            seen.add(pk)
+            packages.append((pk, p["version"], vkey))
         return {"day": v_day(body["day"]), "packages": packages}
 
     def run_scans(self, caller, d, data):
-        for pkg, ver in data["packages"]:
-            if ver not in self.releases.get(pkg, ()):
-                raise Refusal(409, "unknown_release", f"{pkg} {ver} is not released")
-        for pkg in d["packages"]:
-            self.running.get(pkg, set()).discard(d["deployment_id"])
-        d["packages"] = dict(data["packages"])
-        for pkg in d["packages"]:
-            self.running.setdefault(pkg, set()).add(d["deployment_id"])
+        for pk, text, vkey in data["packages"]:
+            if vkey not in self.releases.get(pk, ()):
+                raise Refusal(409, "unknown_release", f"{pk[1]} {text} is not released")
+        for pk in d["packages"]:
+            self.running.get(pk, set()).discard(d["deployment_id"])
+        d["packages"] = {pk: text for pk, text, _ in data["packages"]}
+        d["pkeys"] = {pk: vkey for pk, _, vkey in data["packages"]}
+        for pk in d["packages"]:
+            self.running.setdefault(pk, set()).add(d["deployment_id"])
         d["last_scan_day"] = data["day"]
         self.on_scan(d, data["day"])
         return 200, {"deployment": self.deployment_view(d)}
@@ -486,6 +533,30 @@ class Service(exposures.ExposureMixin):
             d["windows"] = data["windows"]
         return 200, {"deployment": self.deployment_view(d)}
 
+    # ---- freezes -------------------------------------------------------------------------------
+
+    def parse_freezes(self, ctx, body):
+        fields(body, ("deployment_id", "from", "until", "day"))
+        day = v_day(body["day"])
+        start, until = body["from"], body["until"]
+        if not is_int(start) or start < day:
+            bad("from must be a day, at least day")
+        if not is_int(until) or until < start:
+            bad("until must be a day, at least from")
+        return {"deployment_id": v_id(body["deployment_id"], "deployment_id"),
+                "from": start, "until": until, "day": day}
+
+    def run_freezes(self, caller, ctx, data):
+        d = self.deployments.get(data["deployment_id"])
+        if d is None or (caller[0] == "team" and d["team_id"] != caller[1]):
+            raise Refusal(404, "not_found", "unknown deployment")
+        self.freezes.setdefault(d["deployment_id"], []).append((data["from"], data["until"]))
+        return 201, {"freeze": {"deployment_id": d["deployment_id"], "from": data["from"],
+                                "until": data["until"], "day": data["day"]}}
+
+    def frozen(self, deployment_id: str, day: int) -> bool:
+        return any(a <= day <= b for a, b in self.freezes.get(deployment_id, ()))
+
     # ---- plans ---------------------------------------------------------------------------------
 
     def parse_plans(self, ctx, body):
@@ -500,7 +571,7 @@ class Service(exposures.ExposureMixin):
         if day in self.plans:
             raise Refusal(409, "already_planned", "a plan exists for that day")
         upgrades = self.forced if self.forced is not None \
-            else planner.make_plan(self, day, data["slots"])
+            else planner.make_plan(self, day, data["slots"], self.legacy)
         plan = {"day": day, "slots": data["slots"], "upgrades": upgrades}
         self.plans[day] = plan
         return 201, {"plan": plan}
@@ -508,40 +579,43 @@ class Service(exposures.ExposureMixin):
     # ---- state transfer ------------------------------------------------------------------------
 
     def export(self) -> dict:
-        return {"format": "exposure-journal", "version": 1, "reset": self.reset_body,
+        return {"format": "exposure-journal", "version": 2, "reset": self.reset_body,
                 "requests": self.log}
 
 
-def _no_constant(name):
-    raise ValueError(name)
-
-
 def rebuild(doc) -> "Service":
-    """A service restored from an export document; raises ValueError on anything the service
-    did not produce."""
-    if type(doc) is not dict or set(doc) != {"format", "version", "reset", "requests"} \
-            or doc["format"] != "exposure-journal" or doc["version"] != 1 \
-            or type(doc["requests"]) is not list:
+    """A service restored from an export document (this service's, or the stage-1
+    service's); raises ValueError on anything the service did not produce."""
+    if type(doc) is not dict or doc.get("format") != "exposure-journal" \
+            or doc.get("version") not in (1, 2) or type(doc.get("requests")) is not list \
+            or set(doc) != {"format", "version", "reset", "requests"}:
         raise ValueError("not an export")
+    legacy = doc["version"] == 1
     try:
         reset = parse_reset(doc["reset"])
     except Refusal as r:
         raise ValueError(r.message) from None
     svc = Service(reset)
+    svc.legacy = legacy
+    allowed = {"t", "m", "p", "k", "b", "s", "u"} | (set() if legacy else {"r"})
+    need = {"t", "m", "p", "k", "b", "s"} | (set() if legacy else {"r"})
     for e in doc["requests"]:
-        if type(e) is not dict or not {"t", "m", "p", "k", "b", "s"} <= set(e) <= \
-                {"t", "m", "p", "k", "b", "s", "u"} \
+        if type(e) is not dict or not need <= set(e) <= allowed \
                 or type(e["t"]) is not str or e["m"] != "POST" or type(e["p"]) is not str \
-                or type(e["k"]) is not str or not is_int(e["s"]):
+                or type(e["k"]) is not str or not is_int(e["s"]) \
+                or (not legacy and type(e["r"]) is not str):
             raise ValueError("bad request entry")
         svc.forced = e.get("u")
         try:
-            status, _, entry = svc.handle("POST", e["p"], [], "Bearer " + e["t"], e["k"],
-                                          json.dumps(e["b"]).encode("utf-8"))
+            status, _, entry = svc.handle(
+                "POST", e["p"], [], "Bearer " + e["t"], e["k"],
+                json.dumps(e["b"]).encode("utf-8"),
+                None if legacy else e["r"].encode("utf-8"))
         except Refusal:
             raise ValueError("entry does not replay") from None
         finally:
             svc.forced = None
         if entry is None or status != e["s"]:
             raise ValueError("entry does not replay")
+    svc.legacy = False
     return svc

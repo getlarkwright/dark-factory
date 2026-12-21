@@ -12,6 +12,9 @@ import core
 from journal import Journal, read_lines
 
 DATA_DIR = os.environ.get("DATA_DIR", "/data")
+HERE = os.path.dirname(os.path.abspath(__file__))
+with open(os.path.join(HERE, "dashboard.html"), "rb") as _f:
+    DASHBOARD = _f.read()
 STATUS_TEXT = {200: "OK", 201: "Created", 204: "No Content", 401: "Unauthorized",
                403: "Forbidden", 404: "Not Found", 405: "Method Not Allowed", 409: "Conflict",
                422: "Unprocessable Entity", 500: "Internal Server Error"}
@@ -40,7 +43,8 @@ class App:
             e = json.loads(line)
             svc.forced = e.get("u")
             svc.handle("POST", e["p"], [], "Bearer " + e["t"], e["k"],
-                       json.dumps(e["b"]).encode("utf-8"))
+                       json.dumps(e["b"]).encode("utf-8"),
+                       e["r"].encode("utf-8") if "r" in e else None)
             svc.forced = None
         return svc
 
@@ -49,7 +53,7 @@ class App:
     def dispatch(self, method, path, query, authz, key, raw):
         """Returns (status, body bytes)."""
         try:
-            if path.startswith("/_test/") or path == "/health":
+            if path.startswith("/_test/") or path in ("/health", "/dashboard"):
                 return self._public(method, path, raw)
             with self.lock:
                 try:
@@ -70,6 +74,8 @@ class App:
     def _public(self, method, path, raw):
         if path == "/health" and method == "GET":
             return 200, b'{"status":"ok"}'
+        if path == "/dashboard" and method == "GET":
+            return 200, DASHBOARD
         if path == "/_test/reset" and method == "POST":
             try:
                 doc = json.loads(raw.decode("utf-8"), parse_constant=core._no_constant)
@@ -122,8 +128,10 @@ class Handler(BaseHTTPRequestHandler):
         status, body = self.app.dispatch(
             self.command, parts.path, query, self.headers.get("Authorization"),
             self.headers.get("Idempotency-Key"), raw)
+        ctype = "text/html; charset=utf-8" if parts.path == "/dashboard" and status == 200 \
+            else "application/json"
         head = (f"HTTP/1.1 {status} {STATUS_TEXT.get(status, 'OK')}\r\n"
-                f"Content-Type: application/json\r\nContent-Length: {len(body)}\r\n\r\n")
+                f"Content-Type: {ctype}\r\nContent-Length: {len(body)}\r\n\r\n")
         self.wfile.write(head.encode("latin-1") + body)
 
     do_GET = do_POST = do_PUT = do_DELETE = do_PATCH = serve

@@ -23,6 +23,7 @@ class ExposureMixin:
         self.adv_exp: dict[str, set] = {}          # advisory_id -> {deployment_id}
         self.keys: list[tuple] = []                # all keys, sorted
         self.team_keys: dict[str, list] = {}       # team_id -> sorted keys
+        self.eco_keys: dict[str, list] = {}        # ecosystem -> sorted keys
         self.fixagg: dict[int, list] = {}          # fix_by -> [count, exploited, base weight]
 
     # ---- aggregates ------------------------------------------------------------------------
@@ -60,15 +61,17 @@ class ExposureMixin:
 
     # ---- the rule: exposed exactly while the deployment runs a version inside a range ------
 
-    def inside(self, adv: dict, version: str) -> bool:
-        from planner import inside_t  # pylint: disable=import-outside-toplevel
-        from core import vt  # pylint: disable=import-outside-toplevel
-        return inside_t(adv, vt(version))
+    @staticmethod
+    def inside(adv: dict, vkey) -> bool:
+        for lo, hi in adv["_rt"]:
+            if (lo is None or vkey >= lo) and (hi is None or vkey < hi):
+                return True
+        return False
 
-    def _open(self, dep_id: str, adv: dict, version: str, day: int):
+    def _open(self, dep_id: str, adv: dict, text: str, day: int):
         aid = adv["advisory_id"]
-        e = {"deployment_id": dep_id, "advisory_id": aid,
-             "package": adv["package"], "version": version, "opened_day": day,
+        e = {"deployment_id": dep_id, "advisory_id": aid, "pk": adv["pk"],
+             "version": text, "opened_day": day,
              "fix_by": fix_by_for(day, adv["severity"])}
         key = (dep_id, aid)
         self.exposures[key] = e
@@ -76,6 +79,7 @@ class ExposureMixin:
         self.adv_exp.setdefault(aid, set()).add(dep_id)
         insort(self.keys, key)
         insort(self.team_keys.setdefault(self.deployments[dep_id]["team_id"], []), key)
+        insort(self.eco_keys.setdefault(adv["pk"][0], []), key)
         self._add(e, 1)
 
     def _close(self, dep_id: str, aid: str):
@@ -87,34 +91,37 @@ class ExposureMixin:
         del self.keys[bisect_left(self.keys, key)]
         tk = self.team_keys[self.deployments[dep_id]["team_id"]]
         del tk[bisect_left(tk, key)]
+        ek = self.eco_keys[e["pk"][0]]
+        del ek[bisect_left(ek, key)]
 
     def on_advisory(self, adv: dict, day: int):
-        for dep_id in self.running.get(adv["package"], ()):
-            version = self.deployments[dep_id]["packages"][adv["package"]]
-            if self.inside(adv, version):
-                self._open(dep_id, adv, version, day)
+        pk = adv["pk"]
+        for dep_id in self.running.get(pk, ()):
+            d = self.deployments[dep_id]
+            if self.inside(adv, d["pkeys"][pk]):
+                self._open(dep_id, adv, d["packages"][pk], day)
 
     def on_scan(self, d: dict, day: int):
         dep_id = d["deployment_id"]
         holding = {}
-        for pkg, ver in d["packages"].items():
-            for aid in self.by_package.get(pkg, ()):
-                if self.inside(self.advisories[aid], ver):
-                    holding[aid] = (pkg, ver)
+        for pk, vkey in d["pkeys"].items():
+            for aid in self.by_package.get(pk, ()):
+                if self.inside(self.advisories[aid], vkey):
+                    holding[aid] = d["packages"][pk]
         have = self.dep_exp.get(dep_id, {})
         for aid in [a for a in have if a not in holding]:
             self._close(dep_id, aid)
-        for aid, (pkg, ver) in holding.items():
+        for aid, text in holding.items():
             if aid in have:
-                have[aid]["version"] = ver
+                have[aid]["version"] = text
             else:
-                self._open(dep_id, self.advisories[aid], ver, day)
+                self._open(dep_id, self.advisories[aid], text, day)
 
     # ---- views -----------------------------------------------------------------------------
 
     def exposure_view(self, e: dict) -> dict:
         return {"deployment_id": e["deployment_id"], "advisory_id": e["advisory_id"],
-                "package": e["package"], "version": e["version"],
+                "ecosystem": e["pk"][0], "package": e["pk"][1], "version": e["version"],
                 "opened_day": e["opened_day"], "fix_by": e["fix_by"],
                 "exploited": self.advisories[e["advisory_id"]]["exploited_day"] is not None,
                 "overdue": self.highest > e["fix_by"]}
@@ -136,7 +143,7 @@ class ExposureMixin:
 
     def parse_get_exposures(self, ctx, query):
         from core import bad  # pylint: disable=import-outside-toplevel
-        limit, after = 100, None
+        limit, after, eco = 100, None, None
         seen = set()
         for k, v in query:
             if k in seen:
@@ -151,22 +158,44 @@ class ExposureMixin:
                 if len(parts) != 2 or not all(ID_RE.fullmatch(p) for p in parts):
                     bad("after must be <deployment_id>/<advisory_id>")
                 after = (parts[0], parts[1])
-        return {"deployment": ctx, "limit": limit, "after": after}
+            elif k == "ecosystem":
+                if v not in ("plain", "wren", "heron", "crane"):
+                    bad("unknown ecosystem")
+                eco = v
+        return {"deployment": ctx, "limit": limit, "after": after, "eco": eco}
 
     def run_get_exposures(self, caller, ctx, data):
-        limit, after = data["limit"], data["after"]
+        limit, after, eco = data["limit"], data["after"], data["eco"]
         if data["deployment"] is not None:
             dep = data["deployment"]
-            aids = sorted(self.dep_exp.get(dep, ()))
+            es = self.dep_exp.get(dep, {})
+            aids = sorted(a for a, e in es.items() if eco is None or e["pk"][0] == eco)
             if after is not None:
                 aids = [a for a in aids if (dep, a) > after]
             page = [(dep, a) for a in aids[:limit]]
             more = len(aids) > limit
         else:
-            keys = self.team_keys.get(caller[1], []) if caller[0] == "team" else self.keys
+            if caller[0] == "team":
+                keys, team = self.team_keys.get(caller[1], []), True
+            elif eco is not None:
+                keys, team = self.eco_keys.get(eco, []), False
+            else:
+                keys, team = self.keys, False
             start = bisect_right(keys, after) if after is not None else 0
-            page = keys[start:start + limit]
-            more = len(keys) > start + limit
+            if team and eco is not None:
+                page, more, i = [], False, start
+                while i < len(keys):
+                    k = keys[i]
+                    i += 1
+                    if self.exposures[k]["pk"][0] != eco:
+                        continue
+                    if len(page) == limit:
+                        more = True
+                        break
+                    page.append(k)
+            else:
+                page = keys[start:start + limit]
+                more = len(keys) > start + limit
         return 200, {"exposures": [self.exposure_view(self.exposures[k]) for k in page],
                      "has_more": more}
 

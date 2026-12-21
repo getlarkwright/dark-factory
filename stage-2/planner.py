@@ -26,23 +26,6 @@ EXPLOIT_MEAN = 10.0  # mean days from publication to exploitation of an exploite
 CACHE_LIMIT = 200000
 
 
-def _ranges_t(adv):
-    cached = adv.get("_rt")
-    if cached is None:
-        from core import vt  # pylint: disable=import-outside-toplevel
-        cached = [(vt(r["introduced"]) if r["introduced"] else None,
-                   vt(r["fixed"]) if r["fixed"] else None) for r in adv["ranges"]]
-        adv["_rt"] = cached
-    return cached
-
-
-def inside_t(adv, t) -> bool:
-    for lo, hi in _ranges_t(adv):
-        if (lo is None or t >= lo) and (hi is None or t < hi):
-            return True
-    return False
-
-
 def _p_exploited_by(adv, day: int, t: int) -> float:
     """Chance an advisory not exploited by `day` is exploited by day `t` (a model of the
     feed: `likelihood` per mille ever, about ten days after publication)."""
@@ -82,38 +65,45 @@ def _gap(windows, day: int) -> int:
     return 7
 
 
-def _signatures(svc, pkg: str, running: str, rt, aids: tuple) -> list:
-    """For a package at `running` exposed to advisories `aids`: the distinct outcomes of
-    moving to a newer release, as (closed advisories, opened advisories, tuple, version) with
-    the newest release per outcome, and only outcomes that close something."""
+def _signatures(svc, pk, running, aids: tuple) -> list:
+    """For a package at version key `running`, exposed to advisories `aids`: the distinct
+    outcomes of moving to a newer, un-yanked release, as (closed advisories, opened
+    advisories, newest version key, its text, {version key: text of every version with that
+    outcome}); only outcomes that close something."""
     cache = svc.sig_cache
-    key = (pkg, running, len(svc.release_list.get(pkg, ())), len(svc.by_package.get(pkg, ())),
-           aids)
+    key = (pk, running, svc.pkg_rev.get(pk, 0), aids)
     hit = cache.get(key)
     if hit is not None:
         return hit
+    advs = svc.advisories
     have = set(aids)
-    others = [a for a in svc.by_package.get(pkg, ()) if a not in have]
+    others = [a for a in svc.by_package.get(pk, ()) if a not in have]
+    gone = svc.yanked.get(pk, ())
     out: dict = {}
-    for t, v in svc.release_list.get(pkg, ()):
-        if t <= rt:
+    for vkey, text in svc.release_list.get(pk, ()):
+        if vkey <= running or vkey in gone:
             continue
-        closed = tuple(a for a in aids if not inside_t(svc.advisories[a], t))
+        closed = tuple(a for a in aids if not svc.inside(advs[a], vkey))
         if not closed:
             continue
-        opened = tuple(a for a in others if inside_t(svc.advisories[a], t))
-        out[(closed, opened)] = (t, v)
-    res = [(c, o, t, v) for (c, o), (t, v) in out.items()]
+        opened = tuple(a for a in others if svc.inside(advs[a], vkey))
+        cls = out.setdefault((closed, opened), {})
+        cls[vkey] = text
+    res = []
+    for (closed, opened), members in out.items():
+        newest = max(members)
+        res.append((closed, opened, newest, members[newest], members))
     if len(cache) > CACHE_LIMIT:
         cache.clear()
     cache[key] = res
     return res
 
 
-def make_plan(svc, day: int, slots: int) -> list:
+def make_plan(svc, day: int, slots: int, legacy: bool = False) -> list:
+    """Upgrades of one wren/heron/crane package to one version share a slot; every plain
+    upgrade takes its own. A slot is a *unit*: (package, version) or one plain pair."""
     if slots <= 0:
         return []
-    from core import vt  # pylint: disable=import-outside-toplevel
     prefixes: dict = {}
 
     def prefix(aid, horizon):
@@ -123,22 +113,22 @@ def make_plan(svc, day: int, slots: int) -> list:
             p = prefixes[k] = _prefix(svc.advisories[aid], day, horizon)
         return p
 
-    ranked = []
+    pairs = []
     for dep_id, dep in svc.deployments.items():
         if day % 7 not in dep["windows"]:
             continue
         mine = svc.dep_exp.get(dep_id)
-        if not mine:
+        if not mine or svc.frozen(dep_id, day):
             continue
         by_pkg: dict = {}
         for e in mine.values():
-            by_pkg.setdefault(e["package"], []).append(e)
+            by_pkg.setdefault(e["pk"], []).append(e)
         crit = dep["criticality"]
         horizon = max(_gap(dep["windows"], day), LOOKAHEAD)
-        for pkg, exps in by_pkg.items():
-            running = exps[0]["version"]
+        for pk, exps in by_pkg.items():
+            running = dep["pkeys"][pk]
             aids = tuple(sorted(e["advisory_id"] for e in exps))
-            sigs = _signatures(svc, pkg, running, vt(running), aids)
+            sigs = _signatures(svc, pk, running, aids)
             if not sigs:
                 continue
             gain = {}
@@ -148,15 +138,45 @@ def make_plan(svc, day: int, slots: int) -> list:
                 k0 = min(max(e["fix_by"] + 1 - day, 0), horizon)
                 gain[aid] = crit * svc.advisories[aid]["severity"] * (
                     s[k0] + 5 * (s[horizon] - s[k0]))
-            best = None
-            for closed, opened, t, v in sigs:
+            nets = []
+            for closed, opened, _nk, _nt, _members in sigs:
                 net = 0.0
                 for a in closed:
                     net += gain[a]
                 for a in opened:
                     net -= crit * svc.advisories[a]["severity"] * prefix(a, horizon)[horizon]
-                if best is None or (net, t) > (best[0], best[1]):
-                    best = (net, t, v)
-            ranked.append((-best[0], dep_id, pkg, best[2]))
-    ranked.sort()
-    return [{"deployment_id": d, "package": p, "version": v} for _, d, p, v in ranked[:slots]]
+                nets.append(net)
+            best = max(range(len(sigs)), key=lambda i: (nets[i], sigs[i][2]))
+            pairs.append((dep_id, pk, sigs, nets, best))
+
+    units: dict = {}
+    for i, (dep_id, pk, sigs, nets, best) in enumerate(pairs):
+        ukey = (pk, sigs[best][2]) if pk[0] != "plain" else (pk, dep_id)
+        u = units.get(ukey)
+        if u is None:
+            u = units[ukey] = [0.0, []]
+        u[0] += nets[best]
+        u[1].append(i)
+    order = sorted(units.items(), key=lambda kv: (-kv[1][0], kv[0][0], str(kv[0][1])))
+    chosen = order[:slots]
+    out, taken, versions = [], set(), {}
+    for ukey, (_value, members) in chosen:
+        for i in sorted(members, key=lambda j: pairs[j][0]):
+            dep_id, pk, sigs, nets, best = pairs[i]
+            out.append((dep_id, pk, sigs[best][3]))
+            taken.add(i)
+        if ukey[0][0] != "plain":
+            versions.setdefault(ukey[0], []).append(ukey[1])
+    # pairs left out may still join a chosen version of their package at no cost
+    for i, (dep_id, pk, sigs, nets, _best) in enumerate(pairs):
+        if i in taken or pk not in versions:
+            continue
+        pick = None
+        for vkey in versions[pk]:
+            for j, sig in enumerate(sigs):
+                if vkey in sig[4] and (pick is None or nets[j] > pick[0]):
+                    pick = (nets[j], sig[4][vkey])
+        if pick is not None:
+            out.append((dep_id, pk, pick[1]))
+    return [{"deployment_id": d, "ecosystem": pk[0], "package": pk[1], "version": v}
+            for d, pk, v in out]

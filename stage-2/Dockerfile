@@ -1,6 +1,6 @@
 FROM python:3.12-slim
 ENV PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1 DATA_DIR=/data
 WORKDIR /app
-COPY *.py /app/
+COPY *.py dashboard.html /app/
 RUN mkdir -p /data
 CMD ["python", "/app/server.py"]
