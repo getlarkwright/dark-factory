@@ -14,12 +14,13 @@ class CheckFail(Exception):
     pass
 
 
-STRIP = bool(os.environ.get("S2STRIP"))     # run the stage-1 suite against stage 2: drop ecosystem "plain" from answers
+STRIP = bool(os.environ.get("S2STRIP") or os.environ.get("S3STRIP"))     # run the stage-1/2 suites against stage 2/3: drop ecosystem "plain" from answers
+STRIP3 = bool(os.environ.get("S3STRIP"))     # ... and, against stage 3, `via` and an empty `requires`
 
 
 def _strip(x):
     if isinstance(x, dict):
-        return {k: _strip(v) for k, v in x.items() if not (k == "ecosystem" and v == "plain")}
+        return {k: _strip(v) for k, v in x.items() if not (k == "ecosystem" and v == "plain") and not (STRIP3 and (k == "via" or (k == "requires" and v == [])))}
     if isinstance(x, list):
         return [_strip(v) for v in x]
     return x
