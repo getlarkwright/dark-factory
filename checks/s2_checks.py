@@ -487,3 +487,28 @@ def _():
 def _():
     setup(); rel2("heron", "libz", "1.0"); rel2("heron", "libz", "2.0"); adv2("A1", "heron", "libz", [rng(None, "2.0")]); scan2("d3", [("heron", "libz", "1.0")], 1)
     eq(plan2(2, 0), [])
+
+
+@check("val.nonstring_values_everywhere", "Versions: text that is not a version (any JSON type) is 422, never a server error")
+def _():
+    setup()
+    for e in ECOS: rel2(e, "base", V.VALID[e][0])
+    bad = []
+    for e in ECOS:
+        for v in ([], {}, ["1.0.0"], {"a": 1}, 5, 1.5, None, True, False):
+            for label, path, tok, body in (
+                ("release", "/releases", FEED, dict(E(e), package="n", version=v, day=0)),
+                ("scan", "/deployments/d1/scans", SCAN, {"day": 0, "packages": [dict(E(e), package="base", version=v)]}),
+                ("range-i", "/advisories", FEED, dict(E(e), advisory_id="NV", package="base", ranges=[rng(v, None)], severity=1, likelihood=1, day=0)),
+                ("range-f", "/advisories", FEED, dict(E(e), advisory_id="NV", package="base", ranges=[rng(None, v)], severity=1, likelihood=1, day=0)),
+                ("yank", "/yanks", FEED, dict(E(e), package="base", version=v, day=0)),
+                ("pkg", "/releases", FEED, dict(E(e), package=v, version=V.VALID[e][0], day=0)),
+            ):
+                r = P(path, body, tok)
+                if label.startswith("range") and v is None and r.s in (201, 409): continue      # null is a legal bound
+                if r.s != 422 and not (label == "range-i" and v is None):
+                    bad.append((e, label, repr(v), r.s))
+    ok(not bad, f"{len(bad)} not 422: {bad[:10]}")
+    for tok_body in ({"deployment_id": ["d1"], "from": 5, "until": 6, "day": 1}, {"deployment_id": {"a": 1}, "from": 5, "until": 6, "day": 1}):
+        st(P("/freezes", tok_body, OPS), 422, "validation_failed")
+    st(P("/advisories/%5B%5D/exploited", {"day": 1}, FEED), 404)
