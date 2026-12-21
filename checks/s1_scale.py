@@ -33,6 +33,16 @@ tm("exposures page 500", lambda: st(exposures(limit=500), 200))
 tm("exposures team", lambda: st(exposures("tt3", limit=500), 200))
 tm("exposures walk all", lambda: allexp())
 r = tm("plan slots=1000", lambda: P("/plans", {"day": 7, "slots": 1000}, OPS)); st(r, 201); print("plan upgrades", len(r.j["plan"]["upgrades"]), "dt", r.dt)
+# sequential per-op latency (no concurrency) at full volume
+def seq(name, f, n=10):
+    ds = sorted(f().dt for _ in range(n)); print(f"seq {name}: median {ds[n//2]*1000:.0f} ms max {ds[-1]*1000:.0f} ms")
+seq("GET /summary", lambda: G("/summary"))
+seq("GET /exposures?limit=500", lambda: exposures(limit=500))
+seq("GET /exposures (team)", lambda: exposures("tt3"))
+seq("GET /deployments/dep005", lambda: G("/deployments/dep005"))
+_i = iter(range(1000))
+seq("POST /releases", lambda: P("/releases", {"package": "pkg001", "version": f"8.{next(_i)}.0", "day": 1}, FEED))
+seq("POST /deployments/x/scans (30 pkgs)", lambda: P("/deployments/dep001/scans", {"day": 1, "packages": [{"package": p, "version": "1.0.0"} for p in pk[:30]]}, SCAN))
 # 50 in flight mix
 def mix(i):
     k = i % 5
