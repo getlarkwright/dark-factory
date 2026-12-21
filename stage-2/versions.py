@@ -136,9 +136,13 @@ def _crane(text):
 _PARSERS = {"plain": _plain, "wren": _wren, "heron": _heron, "crane": _crane}
 
 
-@functools.lru_cache(maxsize=200000)
-def key(ecosystem: str, text: str):
-    if ecosystem not in _PARSERS or type(text) is not str or len(text) > LONGEST \
-            or not text.isascii():
+def key(ecosystem, text):
+    if type(ecosystem) is not str or type(text) is not str or ecosystem not in _PARSERS \
+            or len(text) > LONGEST or not text.isascii():
         return None
+    return _key(ecosystem, text)
+
+
+@functools.lru_cache(maxsize=200000)
+def _key(ecosystem: str, text: str):
     return _PARSERS[ecosystem](text)
