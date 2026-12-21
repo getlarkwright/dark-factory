@@ -58,12 +58,7 @@ else:
     saved = json.load(open(sf))
     def verify(tag):
         expect(snap() == saved["snap"], f"{tag}: state differs")
-        bad = []
-        for e in saved["log"]:
-            rr = call("POST", e["path"], body=e["body"], tok=TOK[e["role"]], key=e["key"])
-            if rr.s != e["status"] or rr.t != e["raw"]: bad.append((e["key"], e["status"], rr.s, e["raw"][:90], rr.t[:90]))
-        expect(not bad, f"{tag}: replays differ {bad[:3]}")
-        # yank survives: still already_yanked, the yank names the release as released
+        # (behaviour first, replays last: a replay of an entry the restore lost would re-execute it and hide the loss) yank survives: still already_yanked, the yank names the release as released
         st(P("/yanks", {"ecosystem": "heron", "package": "libz", "version": "2.2.0", "day": 4}, FEED, key=f"n-{tag}"), 409, "already_yanked")
         # freezes survive: d3 is frozen 5..8 whatever its windows; d1 on 12; a plan never uses the yanked heron 2.2.0
         res = {}
@@ -75,12 +70,23 @@ else:
         expect(any(u[0] == "d1" for u in res[7]), f"{tag}: d1 (window day 7, not frozen) was not planned: {res[7]}")
         expect(not any(u[0] == "d1" for u in res[10]), f"{tag}: d1 upgraded on its frozen day 10 (team freeze): {res[10]}")
         expect(not any(u[2:] == ("libz", "2.2.0") and u[1] == "heron" for d in res for u in res[d]), f"{tag}: yanked release planned")
+        bad = []
+        for e in saved["log"]:
+            rr = call("POST", e["path"], body=e["body"], tok=TOK[e["role"]], key=e["key"])
+            if rr.s != e["status"] or rr.t != e["raw"]: bad.append((e["key"], e["status"], rr.s, e["raw"][:90], rr.t[:90]))
+        expect(not bad, f"{tag}: replays differ {bad[:3]}")
         return res
-    r1 = verify("restart" if phase == "post" else phase)
+    try:
+        r1 = verify("restart" if phase == "post" else phase)
+    except Exception as exc:          # a failed st()/eq() inside verify is a failure of the state check
+        expect(False, f"restart: {type(exc).__name__}: {str(exc)[:300]}"); print("STATE", phase, "FAIL"); sys.exit(1)
     # round trip of a stage-2 export (taken before the kill) into a reset service
     doc = saved["export"]
     setup(); expect(call("POST", "/_test/import", raw=doc).s == 204, "import of a stage-2 export")
-    r2 = verify("imported")
+    try:
+        r2 = verify("imported")
+    except Exception as exc:
+        expect(False, f"imported: {type(exc).__name__}: {str(exc)[:300]}"); print("STATE", phase, "FAIL"); sys.exit(1)
     expect(r1 == r2, f"plans differ after import: {r1} vs {r2}")
     # and a second-generation export of the imported state imports again
     ex = call("GET", "/_test/export"); st(ex, 200); before = {"s": summary(), "e": allexp()}

@@ -21,3 +21,14 @@ Run from a clean clone, container on an internal network (no outbound), 2 CPU / 
 - S2-T5, world_2 seeds 1-3 (checker-built baseline `loss_base2.py`, written from spec "A starting policy" + stage-1 §14; plans checked each day by the simulator for rules 3/4, windows, freezes, yanks):
   baseline 86,292,676 / 33,545,621 / 54,541,659 = 174,379,956; planner 37,524,289 / 14,860,084 / 19,553,925 = 71,938,298 (-58.7%). Matches the builder's figures exactly.
 Planted-fault count: not run for this commit (done at stage review when lead asks).
+
+## S2-T6 (lead's re-read gaps) on f59eddb — all PASS
+New checks (`s2_gaps.py`, `s2_state.py`, `run_s2.sh ... state`); 42/42 stage-2 checks, state script PASS (kill -9 + export/import):
+1. same version across texts (`gap1`, plus `ver.same_version`, `ver.text_as_written`): PASS
+2. range order / same version / foreign grammar 422 (`gap2`, `ver.range_bounds_in_advisory_ecosystem`): PASS
+3. plans never to same version, names release text (`gap3`): PASS
+4. freezes: overlap, multiple, inclusive ends, stale day, team/ops (`gap4`, `freeze.*`); survive kill -9 and export/import (`s2_state.py`): PASS
+5. exposures ecosystem + deployment_id + limit + after, `ecosystem=` and `PLAIN` 422 (`gap5`): PASS
+6. dashboard: covered by `s2_dashboard.py` (18/18): bad/team token error, open-then-bad-token hides fleet, 50 rows in order, refresh keeps token/filter and updates numbers, no other host: PASS
+7. stage-2 export -> import round trip keeps ecosystems, yanks, freezes, replays (`s2_state.py`): PASS
+Stage review: harness stage 2 `--mode isolated` pass (s2-03). Planted faults: 18 planted in a throwaway copy, 18 caught (after fixing my own runner: the first state-check run missed 3 persistence faults because its replay loop re-executed the lost entries and healed them; behaviour is now checked before replays; the first dashboard run was an internal-network error, rerun on a bridge port).
