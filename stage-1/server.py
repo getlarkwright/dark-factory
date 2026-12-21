@@ -38,8 +38,10 @@ class App:
         svc = core.Service(core.parse_reset(first["reset"]))
         for line in lines[1:]:
             e = json.loads(line)
+            svc.forced = e.get("u")
             svc.handle("POST", e["p"], [], "Bearer " + e["t"], e["k"],
                        json.dumps(e["b"]).encode("utf-8"))
+            svc.forced = None
         return svc
 
     # ---- request entry point -------------------------------------------------------------------

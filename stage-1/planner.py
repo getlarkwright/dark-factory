@@ -12,6 +12,10 @@ Choice within those rules (ranking):
   * Candidates are ranked by the expected loss avoided by acting now instead of at the
     deployment's next window (the loss accrued until then, on the weight formula, with the
     exploit chance of unflagged advisories and the overdue step taken into account).
+
+Speed: which versions close which advisories depends only on (package, running version, the
+advisories exposed, the releases and advisories of the package), so it is cached and shared by
+every deployment in the same position; losses use per-advisory prefix sums.
 """
 from __future__ import annotations
 
@@ -19,10 +23,10 @@ import math
 
 LOOKAHEAD = 5        # days of loss counted at least, whatever the next window is
 EXPLOIT_MEAN = 10.0  # mean days from publication to exploitation of an exploited advisory
-BANDS = ((90, 7), (70, 30), (40, 90), (0, 180))
+CACHE_LIMIT = 200000
 
 
-def _ranges_t(svc, adv):
+def _ranges_t(adv):
     cached = adv.get("_rt")
     if cached is None:
         from core import vt  # pylint: disable=import-outside-toplevel
@@ -32,8 +36,8 @@ def _ranges_t(svc, adv):
     return cached
 
 
-def inside_t(svc, adv, t) -> bool:
-    for lo, hi in _ranges_t(svc, adv):
+def inside_t(adv, t) -> bool:
+    for lo, hi in _ranges_t(adv):
         if (lo is None or t >= lo) and (hi is None or t < hi):
             return True
     return False
@@ -55,9 +59,9 @@ def _p_exploited_by(adv, day: int, t: int) -> float:
     return max(0.0, min(1.0, (cdf(t) - base) / left))
 
 
-def _loss(adv, crit: int, fix_by: int, day: int, horizon: int) -> float:
-    """Expected weight summed over days day .. day+horizon-1."""
-    total = 0.0
+def _prefix(adv, day: int, horizon: int) -> list:
+    """S[k] = sum of the exploit factor over days day .. day+k-1."""
+    out = [0.0]
     flagged = adv["exploited_day"] is not None
     for t in range(day, day + horizon):
         if flagged and adv["exploited_day"] <= t:
@@ -66,8 +70,8 @@ def _loss(adv, crit: int, fix_by: int, day: int, horizon: int) -> float:
             x = 1.0
         else:
             x = 1.0 + 9.0 * _p_exploited_by(adv, day, t)
-        total += crit * adv["severity"] * x * (5 if t > fix_by else 1)
-    return total
+        out.append(out[-1] + x)
+    return out
 
 
 def _gap(windows, day: int) -> int:
@@ -78,48 +82,81 @@ def _gap(windows, day: int) -> int:
     return 7
 
 
+def _signatures(svc, pkg: str, running: str, rt, aids: tuple) -> list:
+    """For a package at `running` exposed to advisories `aids`: the distinct outcomes of
+    moving to a newer release, as (closed advisories, opened advisories, tuple, version) with
+    the newest release per outcome, and only outcomes that close something."""
+    cache = svc.sig_cache
+    key = (pkg, running, len(svc.release_list.get(pkg, ())), len(svc.by_package.get(pkg, ())),
+           aids)
+    hit = cache.get(key)
+    if hit is not None:
+        return hit
+    have = set(aids)
+    others = [a for a in svc.by_package.get(pkg, ()) if a not in have]
+    out: dict = {}
+    for t, v in svc.release_list.get(pkg, ()):
+        if t <= rt:
+            continue
+        closed = tuple(a for a in aids if not inside_t(svc.advisories[a], t))
+        if not closed:
+            continue
+        opened = tuple(a for a in others if inside_t(svc.advisories[a], t))
+        out[(closed, opened)] = (t, v)
+    res = [(c, o, t, v) for (c, o), (t, v) in out.items()]
+    if len(cache) > CACHE_LIMIT:
+        cache.clear()
+    cache[key] = res
+    return res
+
+
 def make_plan(svc, day: int, slots: int) -> list:
     if slots <= 0:
         return []
-    groups: dict[tuple, list] = {}
-    for (dep_id, _adv_id), e in svc.exposures.items():
-        if day % 7 in svc.deployments[dep_id]["windows"]:
-            groups.setdefault((dep_id, e["package"]), []).append(e)
     from core import vt  # pylint: disable=import-outside-toplevel
+    prefixes: dict = {}
+
+    def prefix(aid, horizon):
+        k = (aid, horizon)
+        p = prefixes.get(k)
+        if p is None:
+            p = prefixes[k] = _prefix(svc.advisories[aid], day, horizon)
+        return p
+
     ranked = []
-    for (dep_id, pkg), exps in groups.items():
-        dep = svc.deployments[dep_id]
+    for dep_id, dep in svc.deployments.items():
+        if day % 7 not in dep["windows"]:
+            continue
+        mine = svc.dep_exp.get(dep_id)
+        if not mine:
+            continue
+        by_pkg: dict = {}
+        for e in mine.values():
+            by_pkg.setdefault(e["package"], []).append(e)
         crit = dep["criticality"]
         horizon = max(_gap(dep["windows"], day), LOOKAHEAD)
-        running = vt(exps[0]["version"])
-        newer = [(t, v) for t, v in svc.release_list.get(pkg, ()) if t > running]
-        if not newer:
-            continue
-        gains = []
-        for e in exps:
-            adv = svc.advisories[e["advisory_id"]]
-            gains.append((adv, _loss(adv, crit, e["fix_by"], day, horizon)))
-        others = []
-        for aid in svc.by_package.get(pkg, ()):
-            adv = svc.advisories[aid]
-            if not inside_t(svc, adv, running):
-                others.append((adv, _loss(adv, crit, day + next(
-                    d for f, d in BANDS if adv["severity"] >= f), day, horizon)))
-        best = None
-        for t, v in newer:
-            net, closes = 0.0, False
-            for adv, g in gains:
-                if not inside_t(svc, adv, t):
-                    net += g
-                    closes = True
-            if not closes:
+        for pkg, exps in by_pkg.items():
+            running = exps[0]["version"]
+            aids = tuple(sorted(e["advisory_id"] for e in exps))
+            sigs = _signatures(svc, pkg, running, vt(running), aids)
+            if not sigs:
                 continue
-            for adv, g in others:
-                if inside_t(svc, adv, t):
-                    net -= g
-            if best is None or (net, t) > (best[0], best[1]):
-                best = (net, t, v)
-        if best is not None:
+            gain = {}
+            for e in exps:
+                aid = e["advisory_id"]
+                s = prefix(aid, horizon)
+                k0 = min(max(e["fix_by"] + 1 - day, 0), horizon)
+                gain[aid] = crit * svc.advisories[aid]["severity"] * (
+                    s[k0] + 5 * (s[horizon] - s[k0]))
+            best = None
+            for closed, opened, t, v in sigs:
+                net = 0.0
+                for a in closed:
+                    net += gain[a]
+                for a in opened:
+                    net -= crit * svc.advisories[a]["severity"] * prefix(a, horizon)[horizon]
+                if best is None or (net, t) > (best[0], best[1]):
+                    best = (net, t, v)
             ranked.append((-best[0], dep_id, pkg, best[2]))
     ranked.sort()
     return [{"deployment_id": d, "package": p, "version": v} for _, d, p, v in ranked[:slots]]

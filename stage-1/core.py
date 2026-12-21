@@ -210,6 +210,8 @@ class Service(exposures.ExposureMixin):
         self.plans: dict[int, dict] = {}
         self.idem: dict[tuple, tuple] = {}
         self.log: list[dict] = []                    # recorded requests, for export
+        self.sig_cache: dict = {}
+        self.forced = None            # upgrades of a journalled plan being replayed
         self.init_exposures()
 
     def _grant(self, token: str, kind: str, team_id):
@@ -256,6 +258,8 @@ class Service(exposures.ExposureMixin):
         self.idem[(ckey, key)] = (path, canon, status, out)
         entry = {"t": authz[7:] if authz else "", "m": method, "p": path, "k": key,
                  "b": body, "s": status}
+        if name == "plans" and status == 201:
+            entry["u"] = json.loads(out)["plan"]["upgrades"]
         self.log.append(entry)
         return status, out, entry
 
@@ -417,7 +421,7 @@ class Service(exposures.ExposureMixin):
     def run_exploited(self, caller, adv, data):
         if adv["exploited_day"] is not None:
             raise Refusal(409, "already_exploited", "already flagged")
-        adv["exploited_day"] = data["day"]
+        self.set_exploited(adv, data["day"])
         return 200, {"advisory": self.advisory_view(adv)}
 
     def run_get_advisory(self, caller, adv, data):
@@ -477,7 +481,7 @@ class Service(exposures.ExposureMixin):
 
     def run_changes(self, caller, d, data):
         if "criticality" in data:
-            d["criticality"] = data["criticality"]
+            self.set_criticality(d, data["criticality"])
         if "windows" in data:
             d["windows"] = data["windows"]
         return 200, {"deployment": self.deployment_view(d)}
@@ -495,7 +499,8 @@ class Service(exposures.ExposureMixin):
         day = data["day"]
         if day in self.plans:
             raise Refusal(409, "already_planned", "a plan exists for that day")
-        upgrades = planner.make_plan(self, day, data["slots"])
+        upgrades = self.forced if self.forced is not None \
+            else planner.make_plan(self, day, data["slots"])
         plan = {"day": day, "slots": data["slots"], "upgrades": upgrades}
         self.plans[day] = plan
         return 201, {"plan": plan}
@@ -524,15 +529,19 @@ def rebuild(doc) -> "Service":
         raise ValueError(r.message) from None
     svc = Service(reset)
     for e in doc["requests"]:
-        if type(e) is not dict or set(e) != {"t", "m", "p", "k", "b", "s"} \
+        if type(e) is not dict or not {"t", "m", "p", "k", "b", "s"} <= set(e) <= \
+                {"t", "m", "p", "k", "b", "s", "u"} \
                 or type(e["t"]) is not str or e["m"] != "POST" or type(e["p"]) is not str \
                 or type(e["k"]) is not str or not is_int(e["s"]):
             raise ValueError("bad request entry")
+        svc.forced = e.get("u")
         try:
             status, _, entry = svc.handle("POST", e["p"], [], "Bearer " + e["t"], e["k"],
                                           json.dumps(e["b"]).encode("utf-8"))
         except Refusal:
             raise ValueError("entry does not replay") from None
+        finally:
+            svc.forced = None
         if entry is None or status != e["s"]:
             raise ValueError("entry does not replay")
     return svc

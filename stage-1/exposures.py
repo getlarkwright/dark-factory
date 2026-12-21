@@ -1,9 +1,12 @@
-"""Exposures (§9) and the summary (§11): which deployments are exposed to which advisories."""
+"""Exposures (§9) and the summary (§11): which deployments are exposed to which advisories.
+
+Everything a read needs is kept incrementally: sorted key lists (global and per team) for the
+listing, and per-fix-by-day aggregates for the summary, so no read is O(open exposures)."""
 from __future__ import annotations
 
 import re
 
-from bisect import bisect_right
+from bisect import bisect_left, bisect_right, insort
 
 BANDS = ((90, 7), (70, 30), (40, 90), (0, 180))
 ID_RE = re.compile(r"[A-Za-z0-9_.:-]{1,64}")
@@ -13,33 +16,77 @@ def fix_by_for(opened_day: int, severity: int) -> int:
     return opened_day + next(days for floor, days in BANDS if severity >= floor)
 
 
-def ranges_inside(core_vt, ranges, version: str) -> bool:
-    """Whether `version` lies inside any of the advisory's ranges."""
-    at = core_vt(version)
-    for r in ranges:
-        lo, hi = r["introduced"], r["fixed"]
-        if (lo is None or at >= core_vt(lo)) and (hi is None or at < core_vt(hi)):
-            return True
-    return False
-
-
 class ExposureMixin:
     def init_exposures(self):
         self.exposures: dict[tuple, dict] = {}     # (deployment_id, advisory_id) -> exposure
         self.dep_exp: dict[str, dict] = {}         # deployment_id -> {advisory_id: exposure}
+        self.adv_exp: dict[str, set] = {}          # advisory_id -> {deployment_id}
+        self.keys: list[tuple] = []                # all keys, sorted
+        self.team_keys: dict[str, list] = {}       # team_id -> sorted keys
+        self.fixagg: dict[int, list] = {}          # fix_by -> [count, exploited, base weight]
+
+    # ---- aggregates ------------------------------------------------------------------------
+
+    def _add(self, e: dict, sign: int):
+        adv = self.advisories[e["advisory_id"]]
+        flagged = adv["exploited_day"] is not None
+        agg = self.fixagg.get(e["fix_by"])
+        if agg is None:
+            agg = self.fixagg[e["fix_by"]] = [0, 0, 0]
+        agg[0] += sign
+        if flagged:
+            agg[1] += sign
+        agg[2] += sign * self.deployments[e["deployment_id"]]["criticality"] \
+            * adv["severity"] * (10 if flagged else 1)
+        if agg[0] == 0:
+            del self.fixagg[e["fix_by"]]
+
+    def set_exploited(self, adv: dict, day: int):
+        exps = [self.exposures[(d, adv["advisory_id"])]
+                for d in self.adv_exp.get(adv["advisory_id"], ())]
+        for e in exps:
+            self._add(e, -1)
+        adv["exploited_day"] = day
+        for e in exps:
+            self._add(e, 1)
+
+    def set_criticality(self, d: dict, criticality: int):
+        exps = list(self.dep_exp.get(d["deployment_id"], {}).values())
+        for e in exps:
+            self._add(e, -1)
+        d["criticality"] = criticality
+        for e in exps:
+            self._add(e, 1)
 
     # ---- the rule: exposed exactly while the deployment runs a version inside a range ------
 
     def inside(self, adv: dict, version: str) -> bool:
+        from planner import inside_t  # pylint: disable=import-outside-toplevel
         from core import vt  # pylint: disable=import-outside-toplevel
-        return ranges_inside(vt, adv["ranges"], version)
+        return inside_t(adv, vt(version))
 
     def _open(self, dep_id: str, adv: dict, version: str, day: int):
-        e = {"deployment_id": dep_id, "advisory_id": adv["advisory_id"],
+        aid = adv["advisory_id"]
+        e = {"deployment_id": dep_id, "advisory_id": aid,
              "package": adv["package"], "version": version, "opened_day": day,
              "fix_by": fix_by_for(day, adv["severity"])}
-        self.exposures[(dep_id, adv["advisory_id"])] = e
-        self.dep_exp.setdefault(dep_id, {})[adv["advisory_id"]] = e
+        key = (dep_id, aid)
+        self.exposures[key] = e
+        self.dep_exp.setdefault(dep_id, {})[aid] = e
+        self.adv_exp.setdefault(aid, set()).add(dep_id)
+        insort(self.keys, key)
+        insort(self.team_keys.setdefault(self.deployments[dep_id]["team_id"], []), key)
+        self._add(e, 1)
+
+    def _close(self, dep_id: str, aid: str):
+        key = (dep_id, aid)
+        e = self.exposures.pop(key)
+        self._add(e, -1)
+        del self.dep_exp[dep_id][aid]
+        self.adv_exp[aid].discard(dep_id)
+        del self.keys[bisect_left(self.keys, key)]
+        tk = self.team_keys[self.deployments[dep_id]["team_id"]]
+        del tk[bisect_left(tk, key)]
 
     def on_advisory(self, adv: dict, day: int):
         for dep_id in self.running.get(adv["package"], ()):
@@ -56,24 +103,14 @@ class ExposureMixin:
                     holding[aid] = (pkg, ver)
         have = self.dep_exp.get(dep_id, {})
         for aid in [a for a in have if a not in holding]:
-            del have[aid]
-            del self.exposures[(dep_id, aid)]
+            self._close(dep_id, aid)
         for aid, (pkg, ver) in holding.items():
             if aid in have:
                 have[aid]["version"] = ver
             else:
                 self._open(dep_id, self.advisories[aid], ver, day)
 
-    # ---- weights ---------------------------------------------------------------------------
-
-    def weight(self, e: dict, day: int) -> int:
-        adv = self.advisories[e["advisory_id"]]
-        w = self.deployments[e["deployment_id"]]["criticality"] * adv["severity"]
-        if adv["exploited_day"] is not None and adv["exploited_day"] <= day:
-            w *= 10
-        if day > e["fix_by"]:
-            w *= 5
-        return w
+    # ---- views -----------------------------------------------------------------------------
 
     def exposure_view(self, e: dict) -> dict:
         return {"deployment_id": e["deployment_id"], "advisory_id": e["advisory_id"],
@@ -117,32 +154,34 @@ class ExposureMixin:
         return {"deployment": ctx, "limit": limit, "after": after}
 
     def run_get_exposures(self, caller, ctx, data):
+        limit, after = data["limit"], data["after"]
         if data["deployment"] is not None:
-            keys = sorted(self.dep_exp.get(data["deployment"], {}).values(),
-                          key=lambda e: e["advisory_id"])
-            keys = [(e["deployment_id"], e["advisory_id"]) for e in keys]
+            dep = data["deployment"]
+            aids = sorted(self.dep_exp.get(dep, ()))
+            if after is not None:
+                aids = [a for a in aids if (dep, a) > after]
+            page = [(dep, a) for a in aids[:limit]]
+            more = len(aids) > limit
         else:
-            keys = sorted(self.exposures)
-            if caller[0] == "team":
-                keys = [k for k in keys if self.deployments[k[0]]["team_id"] == caller[1]]
-        if data["after"] is not None:
-            keys = keys[bisect_right(keys, data["after"]):]
-        limit = data["limit"]
-        page = keys[:limit]
+            keys = self.team_keys.get(caller[1], []) if caller[0] == "team" else self.keys
+            start = bisect_right(keys, after) if after is not None else 0
+            page = keys[start:start + limit]
+            more = len(keys) > start + limit
         return 200, {"exposures": [self.exposure_view(self.exposures[k]) for k in page],
-                     "has_more": len(keys) > limit}
+                     "has_more": more}
 
     # ---- GET /summary ----------------------------------------------------------------------
 
     def run_get_summary(self, caller, ctx, data):
         day = self.highest
-        overdue = exploited = risk = 0
-        for e in self.exposures.values():
-            adv = self.advisories[e["advisory_id"]]
-            if day > e["fix_by"]:
-                overdue += 1
-            if adv["exploited_day"] is not None:
-                exploited += 1
-            risk += self.weight(e, day)
-        return 200, {"day": day, "open_exposures": len(self.exposures), "overdue": overdue,
+        count = overdue = exploited = risk = 0
+        for fix_by, (c, x, base) in self.fixagg.items():
+            count += c
+            exploited += x
+            if day > fix_by:
+                overdue += c
+                risk += 5 * base
+            else:
+                risk += base
+        return 200, {"day": day, "open_exposures": count, "overdue": overdue,
                      "exploited_open": exploited, "risk": risk}
