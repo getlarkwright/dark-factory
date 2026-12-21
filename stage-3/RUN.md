@@ -1,11 +1,11 @@
-# Exposure service — stage 2
+# Exposure service — stage 3
 
 Pure Python 3.12 standard library; no third-party packages, no network at run time.
 
 Build and start (from this folder):
 
-    docker build -t exposure-stage2 .
-    docker run --rm -e PORT=8080 -p 8080:8080 exposure-stage2
+    docker build -t exposure-stage3 .
+    docker run --rm -e PORT=8080 -p 8080:8080 exposure-stage3
 
 `GET /health` answers 200 once the service is ready (well under a second).
 

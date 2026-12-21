@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import json
 import re
-from bisect import insort
+from bisect import bisect_right, insort
 
 import exposures
 import planner
@@ -186,7 +186,9 @@ class Service(exposures.ExposureMixin):
                           "scanner_token": None, "ops_token": None}
         self.reset_body = reset
         self.highest = 0
-        self.legacy = False           # render stage-1 shaped responses (stage-1 import)
+        self.legacy = 0               # 1: stage-1 shaped responses, 2: stage-2 shaped (imports)
+        self.min_asof = 0             # earliest day the past can be read after an import
+        self.rel_req: dict[tuple, list] = {}         # (pk, version key) -> [(dep pk, (lo, hi))]
         self.tokens: dict[str, tuple] = {}
         self.current: dict[str, str] = {}
         self.ever: set[str] = set()
@@ -204,7 +206,9 @@ class Service(exposures.ExposureMixin):
             self.deployments[d["deployment_id"]] = {
                 "deployment_id": d["deployment_id"], "team_id": d["team_id"],
                 "criticality": d["criticality"], "windows": list(d["windows"]),
-                "packages": {}, "pkeys": {}, "last_scan_day": None}
+                "packages": {}, "pkeys": {}, "last_scan_day": None, "via": {},
+                "sh_days": [-1], "sh": [(d["criticality"], tuple(d["windows"]))],
+                "ph_days": [], "ph": []}
         self.releases: dict[tuple, dict] = {}        # pk -> {version key: text as released}
         self.release_list: dict[tuple, list] = {}    # pk -> sorted [(key, text)]
         self.yanked: dict[tuple, set] = {}           # pk -> {version keys}
@@ -229,7 +233,7 @@ class Service(exposures.ExposureMixin):
 
     def pkg(self, pk, **rest) -> dict:
         """A record naming a package: ecosystem beside the package name."""
-        out = {} if self.legacy else {"ecosystem": pk[0]}
+        out = {} if self.legacy == 1 else {"ecosystem": pk[0]}
         out["package"] = pk[1]
         out.update(rest)
         return out
@@ -392,12 +396,29 @@ class Service(exposures.ExposureMixin):
     # ---- releases and yanks ----------------------------------------------------------------------
 
     def parse_releases(self, ctx, body):
-        fields(body, ("package", "version", "day"), ("ecosystem",))
+        fields(body, ("package", "version", "day"), ("ecosystem", "requires"))
         eco = v_ecosystem(body)
         name = v_package(body["package"])
         key = v_version(eco, body["version"])
-        return {"pk": (eco, name), "version": body["version"], "vkey": key,
-                "day": v_day(body["day"])}
+        out = {"pk": (eco, name), "version": body["version"], "vkey": key,
+               "day": v_day(body["day"]), "requires": [], "req": []}
+        if "requires" in body:
+            reqs = body["requires"]
+            if type(reqs) is not list or len(reqs) > 10:
+                bad("requires must be a list of up to 10 requirements")
+            seen = set()
+            for r in reqs:
+                fields(r, ("package", "range"), what="requirement")
+                dep = v_package(r["package"])
+                if dep == name:
+                    bad("a release cannot require its own package")
+                if dep in seen:
+                    bad("a package is required at most once")
+                seen.add(dep)
+                ranges, keyed = v_ranges(eco, [r["range"]])
+                out["requires"].append({"package": dep, "range": ranges[0]})
+                out["req"].append(((eco, dep), keyed[0]))
+        return out
 
     def run_releases(self, caller, ctx, data):
         pk, ver, vkey = data["pk"], data["version"], data["vkey"]
@@ -406,11 +427,20 @@ class Service(exposures.ExposureMixin):
             raise Refusal(409, "already_released", "already released")
         have[vkey] = ver
         insort(self.release_list.setdefault(pk, []), (vkey, ver))
+        self.rel_req[(pk, vkey)] = data["req"]
         self._rev(pk)
-        return 201, {"release": self.pkg(pk, version=ver, day=data["day"])}
+        for dep, _ in data["req"]:
+            self._rev(dep)
+        extra = {"requires": data["requires"]} if not self.legacy else {}
+        return 201, {"release": self.pkg(pk, version=ver, day=data["day"], **extra)}
 
     def parse_yanks(self, ctx, body):
-        return self.parse_releases(ctx, body)
+        fields(body, ("package", "version", "day"), ("ecosystem",))
+        eco = v_ecosystem(body)
+        name = v_package(body["package"])
+        key = v_version(eco, body["version"])
+        return {"pk": (eco, name), "version": body["version"], "vkey": key,
+                "day": v_day(body["day"])}
 
     def run_yanks(self, caller, ctx, data):
         pk, vkey = data["pk"], data["vkey"]
@@ -475,15 +505,44 @@ class Service(exposures.ExposureMixin):
 
     # ---- deployments ---------------------------------------------------------------------------
 
-    def deployment_view(self, d):
+    def deployment_view(self, d, as_of=None):
+        if as_of is None:
+            crit, windows, packages, last = d["criticality"], d["windows"], d["packages"], \
+                d["last_scan_day"]
+        else:
+            crit, windows = self.settings_at(d, as_of)
+            i = bisect_right(d["ph_days"], as_of) - 1
+            packages, last = (d["ph"][i], d["ph_days"][i]) if i >= 0 else ({}, None)
         return {"deployment_id": d["deployment_id"], "team_id": d["team_id"],
-                "criticality": d["criticality"], "windows": list(d["windows"]),
-                "packages": [self.pkg(pk, version=d["packages"][pk])
-                             for pk in sorted(d["packages"])],
-                "last_scan_day": d["last_scan_day"]}
+                "criticality": crit, "windows": list(windows),
+                "packages": [self.pkg(pk, version=packages[pk]) for pk in sorted(packages)],
+                "last_scan_day": last}
+
+    @staticmethod
+    def settings_at(d, day):
+        i = bisect_right(d["sh_days"], day) - 1
+        return d["sh"][i]
+
+    def v_asof(self, query):
+        val = None
+        for k, v in query:
+            if k == "as_of":
+                val = v
+                break
+        if val is None:
+            return None
+        if not re.fullmatch(r"[0-9]{1,9}", val):
+            bad("as_of must be a day")
+        x = int(val)
+        if x > self.highest or x < self.min_asof:
+            bad("as_of must be a day from the earliest readable day to the highest accepted day")
+        return x
+
+    def parse_get_deployment(self, ctx, query):
+        return self.v_asof(query)
 
     def run_get_deployment(self, caller, d, data):
-        return 200, {"deployment": self.deployment_view(d)}
+        return 200, {"deployment": self.deployment_view(d, data)}
 
     def parse_scans(self, ctx, body):
         fields(body, ("day", "packages"))
@@ -512,6 +571,8 @@ class Service(exposures.ExposureMixin):
         for pk in d["packages"]:
             self.running.setdefault(pk, set()).add(d["deployment_id"])
         d["last_scan_day"] = data["day"]
+        d["ph_days"].append(data["day"])
+        d["ph"].append(dict(d["packages"]))
         self.on_scan(d, data["day"])
         return 200, {"deployment": self.deployment_view(d)}
 
@@ -531,6 +592,8 @@ class Service(exposures.ExposureMixin):
             self.set_criticality(d, data["criticality"])
         if "windows" in data:
             d["windows"] = data["windows"]
+        d["sh_days"].append(data["day"])
+        d["sh"].append((d["criticality"], tuple(d["windows"])))
         return 200, {"deployment": self.deployment_view(d)}
 
     # ---- freezes -------------------------------------------------------------------------------
@@ -579,43 +642,50 @@ class Service(exposures.ExposureMixin):
     # ---- state transfer ------------------------------------------------------------------------
 
     def export(self) -> dict:
-        return {"format": "exposure-journal", "version": 2, "reset": self.reset_body,
-                "requests": self.log}
+        return {"format": "exposure-journal", "version": 3, "reset": self.reset_body,
+                "min_asof": self.min_asof, "requests": self.log}
 
 
 def rebuild(doc) -> "Service":
-    """A service restored from an export document (this service's, or the stage-1
-    service's); raises ValueError on anything the service did not produce."""
+    """A service restored from an export document (this service's, or an earlier stage's);
+    raises ValueError on anything the service did not produce."""
     if type(doc) is not dict or doc.get("format") != "exposure-journal" \
-            or doc.get("version") not in (1, 2) or type(doc.get("requests")) is not list \
-            or set(doc) != {"format", "version", "reset", "requests"}:
+            or doc.get("version") not in (1, 2, 3) or type(doc.get("requests")) is not list:
         raise ValueError("not an export")
-    legacy = doc["version"] == 1
+    version = doc["version"]
+    if set(doc) != ({"format", "version", "reset", "requests"} | ({"min_asof"} if version == 3
+                                                                   else set())):
+        raise ValueError("not an export")
     try:
         reset = parse_reset(doc["reset"])
     except Refusal as r:
         raise ValueError(r.message) from None
     svc = Service(reset)
-    svc.legacy = legacy
-    allowed = {"t", "m", "p", "k", "b", "s", "u"} | (set() if legacy else {"r"})
-    need = {"t", "m", "p", "k", "b", "s"} | (set() if legacy else {"r"})
+    legacy = version < 3
+    svc.legacy = 1 if version == 1 else 2 if version == 2 else 0
+    if version == 3 and (not is_int(doc["min_asof"]) or doc["min_asof"] < 0):
+        raise ValueError("bad min_asof")
+    first_hand = version == 1          # stage-1 documents carry no first responses
+    allowed = {"t", "m", "p", "k", "b", "s", "u"} | (set() if first_hand else {"r"})
+    need = {"t", "m", "p", "k", "b", "s"} | (set() if first_hand else {"r"})
     for e in doc["requests"]:
         if type(e) is not dict or not need <= set(e) <= allowed \
                 or type(e["t"]) is not str or e["m"] != "POST" or type(e["p"]) is not str \
                 or type(e["k"]) is not str or not is_int(e["s"]) \
-                or (not legacy and type(e["r"]) is not str):
+                or (not first_hand and type(e["r"]) is not str):
             raise ValueError("bad request entry")
         svc.forced = e.get("u")
         try:
             status, _, entry = svc.handle(
                 "POST", e["p"], [], "Bearer " + e["t"], e["k"],
                 json.dumps(e["b"]).encode("utf-8"),
-                None if legacy else e["r"].encode("utf-8"))
+                None if first_hand else e["r"].encode("utf-8"))
         except Refusal:
             raise ValueError("entry does not replay") from None
         finally:
             svc.forced = None
         if entry is None or status != e["s"]:
             raise ValueError("entry does not replay")
-    svc.legacy = False
+    svc.legacy = 0
+    svc.min_asof = doc["min_asof"] if version == 3 else svc.highest
     return svc

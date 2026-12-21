@@ -25,6 +25,40 @@ class ExposureMixin:
         self.team_keys: dict[str, list] = {}       # team_id -> sorted keys
         self.eco_keys: dict[str, list] = {}        # ecosystem -> sorted keys
         self.fixagg: dict[int, list] = {}          # fix_by -> [count, exploited, base weight]
+        self.cur_day = 0                           # day of the latest change to the open set
+        self.snap_starts: list[int] = []           # snapshots of the open set of earlier days
+        self.snaps: list[list] = []                # snaps[i]: exposures open from snap_starts[i]
+
+    # ---- history ---------------------------------------------------------------------------
+
+    def _tick(self, day: int):
+        """The open set is about to change on `day`: keep what it was for earlier days."""
+        if day > self.cur_day:
+            self.snap_starts.append(self.cur_day)
+            self.snaps.append([self.exposures[k] for k in self.keys])
+            self.cur_day = day
+
+    def compute_via(self, d: dict):
+        """Top-level packages reaching each package the deployment runs (stage 3)."""
+        running = d["pkeys"]
+        edges, required = {}, set()
+        for pk, vkey in running.items():
+            deps = [dp for dp, _ in self.rel_req.get((pk, vkey), ()) if dp in running]
+            edges[pk] = deps
+            required.update(deps)
+        via = {pk: set() for pk in running}
+        for top in running:
+            if top in required:
+                continue
+            seen, stack = set(), [top]
+            while stack:
+                k = stack.pop()
+                if k in seen:
+                    continue
+                seen.add(k)
+                via[k].add(top[1])
+                stack.extend(edges[k])
+        d["via"] = {pk: tuple(sorted(names)) for pk, names in via.items()}
 
     # ---- aggregates ------------------------------------------------------------------------
 
@@ -70,15 +104,16 @@ class ExposureMixin:
 
     def _open(self, dep_id: str, adv: dict, text: str, day: int):
         aid = adv["advisory_id"]
+        d = self.deployments[dep_id]
         e = {"deployment_id": dep_id, "advisory_id": aid, "pk": adv["pk"],
-             "version": text, "opened_day": day,
-             "fix_by": fix_by_for(day, adv["severity"])}
+             "opened_day": day, "fix_by": fix_by_for(day, adv["severity"]),
+             "vh": [(day, text, d["via"].get(adv["pk"], ()))]}
         key = (dep_id, aid)
         self.exposures[key] = e
         self.dep_exp.setdefault(dep_id, {})[aid] = e
         self.adv_exp.setdefault(aid, set()).add(dep_id)
         insort(self.keys, key)
-        insort(self.team_keys.setdefault(self.deployments[dep_id]["team_id"], []), key)
+        insort(self.team_keys.setdefault(d["team_id"], []), key)
         insort(self.eco_keys.setdefault(adv["pk"][0], []), key)
         self._add(e, 1)
 
@@ -96,6 +131,7 @@ class ExposureMixin:
 
     def on_advisory(self, adv: dict, day: int):
         pk = adv["pk"]
+        self._tick(day)
         for dep_id in self.running.get(pk, ()):
             d = self.deployments[dep_id]
             if self.inside(adv, d["pkeys"][pk]):
@@ -103,6 +139,8 @@ class ExposureMixin:
 
     def on_scan(self, d: dict, day: int):
         dep_id = d["deployment_id"]
+        self._tick(day)
+        self.compute_via(d)
         holding = {}
         for pk, vkey in d["pkeys"].items():
             for aid in self.by_package.get(pk, ()):
@@ -113,18 +151,45 @@ class ExposureMixin:
             self._close(dep_id, aid)
         for aid, text in holding.items():
             if aid in have:
-                have[aid]["version"] = text
+                e = have[aid]
+                state = (text, d["via"].get(e["pk"], ()))
+                if (e["vh"][-1][1], e["vh"][-1][2]) != state:
+                    e["vh"].append((day, state[0], state[1]))
             else:
                 self._open(dep_id, self.advisories[aid], text, day)
+        # exposures whose via changed without a version change are updated above too
 
     # ---- views -----------------------------------------------------------------------------
 
-    def exposure_view(self, e: dict) -> dict:
+    @staticmethod
+    def _vh_at(e: dict, x):
+        vh = e["vh"]
+        if x is None:
+            return vh[-1]
+        for entry in reversed(vh):
+            if entry[0] <= x:
+                return entry
+        return vh[0]
+
+    def exposure_view(self, e: dict, x=None) -> dict:
+        _, text, via = self._vh_at(e, x)
+        adv = self.advisories[e["advisory_id"]]
+        if x is None:
+            exploited, overdue = adv["exploited_day"] is not None, self.highest > e["fix_by"]
+        else:
+            exploited = adv["exploited_day"] is not None and adv["exploited_day"] <= x
+            overdue = x > e["fix_by"]
         return {"deployment_id": e["deployment_id"], "advisory_id": e["advisory_id"],
-                "ecosystem": e["pk"][0], "package": e["pk"][1], "version": e["version"],
+                "ecosystem": e["pk"][0], "package": e["pk"][1], "version": text,
                 "opened_day": e["opened_day"], "fix_by": e["fix_by"],
-                "exploited": self.advisories[e["advisory_id"]]["exploited_day"] is not None,
-                "overdue": self.highest > e["fix_by"]}
+                "exploited": exploited, "overdue": overdue, "via": list(via)}
+
+    def open_at(self, x):
+        """(live?, exposures sorted by key) open at the end of day x."""
+        if x is None or x >= self.cur_day:
+            return True, None
+        i = bisect_right(self.snap_starts, x) - 1
+        return False, (self.snaps[i] if i >= 0 else [])
 
     # ---- GET /exposures --------------------------------------------------------------------
 
@@ -162,10 +227,14 @@ class ExposureMixin:
                 if v not in ("plain", "wren", "heron", "crane"):
                     bad("unknown ecosystem")
                 eco = v
-        return {"deployment": ctx, "limit": limit, "after": after, "eco": eco}
+        return {"deployment": ctx, "limit": limit, "after": after, "eco": eco,
+                "as_of": self.v_asof(query)}
 
     def run_get_exposures(self, caller, ctx, data):
-        limit, after, eco = data["limit"], data["after"], data["eco"]
+        limit, after, eco, x = data["limit"], data["after"], data["eco"], data["as_of"]
+        live, snap = self.open_at(x)
+        if not live:
+            return self._past_exposures(caller, data, snap)
         if data["deployment"] is not None:
             dep = data["deployment"]
             es = self.dep_exp.get(dep, {})
@@ -196,21 +265,71 @@ class ExposureMixin:
             else:
                 page = keys[start:start + limit]
                 more = len(keys) > start + limit
-        return 200, {"exposures": [self.exposure_view(self.exposures[k]) for k in page],
+        return 200, {"exposures": [self.exposure_view(self.exposures[k], x) for k in page],
                      "has_more": more}
+
+    def _past_exposures(self, caller, data, snap):
+        limit, after, eco, x = data["limit"], data["after"], data["eco"], data["as_of"]
+        dep = data["deployment"]
+        keyf = lambda e: (e["deployment_id"], e["advisory_id"])  # noqa: E731
+        start = bisect_right(snap, after, key=keyf) if after is not None else 0
+        if dep is not None:
+            start = max(start, bisect_left(snap, (dep, ""), key=keyf))
+        team = caller[1] if caller[0] == "team" else None
+        page, more = [], False
+        for i in range(start, len(snap)):
+            e = snap[i]
+            if dep is not None and e["deployment_id"] != dep:
+                if e["deployment_id"] > dep:
+                    break
+                continue
+            if eco is not None and e["pk"][0] != eco:
+                continue
+            if team is not None and self.deployments[e["deployment_id"]]["team_id"] != team:
+                continue
+            if len(page) == limit:
+                more = True
+                break
+            page.append(e)
+        return 200, {"exposures": [self.exposure_view(e, x) for e in page], "has_more": more}
 
     # ---- GET /summary ----------------------------------------------------------------------
 
-    def run_get_summary(self, caller, ctx, data):
-        day = self.highest
+    def parse_get_summary(self, ctx, query):
+        return self.v_asof(query)
+
+    def run_get_summary(self, caller, ctx, x):
+        if x is None or x == self.highest:
+            day = self.highest
+            count = overdue = exploited = risk = 0
+            for fix_by, (c, xx, base) in self.fixagg.items():
+                count += c
+                exploited += xx
+                if day > fix_by:
+                    overdue += c
+                    risk += 5 * base
+                else:
+                    risk += base
+            return 200, {"day": day, "open_exposures": count, "overdue": overdue,
+                         "exploited_open": exploited, "risk": risk}
+        live, snap = self.open_at(x)
+        rows = snap if not live else [self.exposures[k] for k in self.keys]
+        crit = {}
         count = overdue = exploited = risk = 0
-        for fix_by, (c, x, base) in self.fixagg.items():
-            count += c
-            exploited += x
-            if day > fix_by:
-                overdue += c
-                risk += 5 * base
-            else:
-                risk += base
-        return 200, {"day": day, "open_exposures": count, "overdue": overdue,
+        for e in rows:
+            dep = e["deployment_id"]
+            c = crit.get(dep)
+            if c is None:
+                c = crit[dep] = self.settings_at(self.deployments[dep], x)[0]
+            adv = self.advisories[e["advisory_id"]]
+            w = c * adv["severity"]
+            count += 1
+            if adv["exploited_day"] is not None and adv["exploited_day"] <= x:
+                exploited += 1
+                w *= 10
+            if x > e["fix_by"]:
+                overdue += 1
+                w *= 5
+            risk += w
+        return 200, {"day": x, "open_exposures": count, "overdue": overdue,
                      "exploited_open": exploited, "risk": risk}

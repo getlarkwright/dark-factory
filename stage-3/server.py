@@ -34,11 +34,12 @@ class App:
             self.journal.rewrite([self._reset_line()])
 
     def _reset_line(self) -> bytes:
-        return core.dumps({"reset": self.svc.reset_body})
+        return core.dumps({"reset": self.svc.reset_body, "min_asof": self.svc.min_asof})
 
     def _restore(self, lines):
         first = json.loads(lines[0])
         svc = core.Service(core.parse_reset(first["reset"]))
+        svc.min_asof = first.get("min_asof", 0)
         for line in lines[1:]:
             e = json.loads(line)
             svc.forced = e.get("u")
