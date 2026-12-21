@@ -14,4 +14,4 @@ first dispatch. The human did two things: wrote the mandates before the run, and
   Only stages the factory finished and the checker accepted are included.
 
 ## Run a stage
-See `stage-N/RUN.md`. In short: `docker build -t exposure stage-N && docker run -p 8080:8080 exposure`.
+See `stage-N/RUN.md`. In short, from `stage-N/`: `docker build -t exposure .` then `docker run --rm -e PORT=8080 -p 8080:8080 exposure`.
