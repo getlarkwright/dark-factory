@@ -429,3 +429,20 @@ def _():
     d8 = G("/deployments/d3?as_of=8").j["deployment"]; eq(d8["criticality"], 2); eq(d8["windows"], [1]); eq(d8["last_scan_day"], 3)
     d15 = G("/deployments/d3?as_of=15").j["deployment"]; eq(d15["last_scan_day"], 15); eq(d15["packages"][0]["version"], "1.1.0")
     eq(G("/deployments/d3").j["deployment"], d15)
+
+
+@check3("req.unknown_fields", "A requirement or a range with an unknown field is 422 (the stage-1 rule that bodies carry only the named fields)")
+def _():
+    setup()
+    for ent in ({"package": "x", "range": rng(), "extra": 1}, {"package": "x", "range": dict(rng(), extra=1)}, {"package": "x", "range": {"introduced": None}}, {"package": "x", "range": {"fixed": None}}, {"package": "x", "range": {}}, {"package": "x", "range": rng(), "ecosystem": "wren"}):
+        r = P("/releases", {"package": "u1", "version": "1.0.0", "day": 0, "requires": [ent]}, FEED); st(r, 422, "validation_failed", json.dumps(ent))
+    r = P("/releases", {"package": "u2", "version": "1.0.0", "day": 0, "requires": [], "extra": 1}, FEED); st(r, 422, "validation_failed", "unknown release field")
+
+
+@check3("asof.limit_error_wins", "as_of is checked after limit and after: with both bad, the limit/after error is the one reported")
+def _():
+    setup(); rel3(None, "libz", "1.0.0", day=5)
+    for q, word in (("limit=0&as_of=99", "limit"), ("limit=501&as_of=x", "limit"), ("as_of=x&limit=abc", "limit"), ("after=%00&as_of=99", "after"), ("after=zz&as_of=99", "after")):
+        r = G("/exposures?" + q); st(r, 422, "validation_failed", q)
+        ok(word in json.dumps(r.j).lower(), f"{q}: expected the {word} error first, got {r.t[:200]}")
+    r = G("/exposures?as_of=99&limit=5"); st(r, 422); ok("as_of" in r.t.lower(), r.t)

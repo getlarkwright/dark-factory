@@ -11,3 +11,9 @@ T1/T3/T4 checks pass; T2 checks fail as expected; simulator as_of audit (standar
 - FAIL: plans exceed 1 s at full volume (`run_s3.sh ... scale scale3`: 6 plans of 1.03-1.61 s with slots=100 over a 180-day quarter; slots=1000 plan 0.90 s, slowest 0.98 s).
 - PASS otherwise: stage-3 checks 12/12, stage-2 on 3 42/42, stage-1 on 3 111/111, restart/state, imports (stage-1, stage-2), as_of floor survives kill -9, simulator audit all days
   (standard seeds 1-3, shared and staggered seed 1), loss 570,542,493 -> 247,875,816 (-56.6%) standard seeds 1-3.
+
+## Lead's stage-3 re-read items on fc0ad8d — all PASS
+1 requires validation (11 items, own package, package twice, bad package names, bound not in grammar or not ordered, unknown field in requirement/range/release): `req.validation`, `req.unknown_fields`.
+2 via `[]` for packages reachable only through a cycle: `via.ecosystems_and_cycles`.
+3 as_of above highest / non-integer 422, limit/after error reported first, another team's deployment 404: `asof.errors`, `asof.limit_error_wins`.
+4 summary as_of uses that day's criticality before and after a change: `asof.explicit_semantics`.
