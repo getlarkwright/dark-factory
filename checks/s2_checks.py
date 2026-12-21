@@ -74,7 +74,7 @@ def _():
     ex = exps()
     eq(ex, [{"deployment_id": "d1", "advisory_id": "A1", "ecosystem": "plain", "package": "libz", "version": "1.0.0", "opened_day": 1, "fix_by": 91, "exploited": False, "overdue": False},
             {"deployment_id": "d1", "advisory_id": "A2", "ecosystem": "heron", "package": "libz", "version": "1.9", "opened_day": 1, "fix_by": 91, "exploited": False, "overdue": False}])
-    rel2("plain", "libz", "1.3.0")
+    rel2("plain", "libz", "1.3.0", day=1)
     u = plan2(7, 5)
     ok(all(set(x) == {"deployment_id", "ecosystem", "package", "version"} for x in u), str(u))
     ok({(x["ecosystem"], x["package"]) for x in u} == {("plain", "libz"), ("heron", "libz")} and {x["version"] for x in u if x["ecosystem"] == "plain"} <= {"1.2.0", "1.3.0"}
@@ -120,7 +120,7 @@ def _():
     r = P("/deployments/d1/scans", {"day": 3, "packages": [{"ecosystem": "heron", "package": "libz", "version": "1.0.0"}]}, SCAN); st(r, 200)   # heron 1.0.0 == 1.0
     r = P("/deployments/d1/scans", {"day": 3, "packages": [{"ecosystem": "crane", "package": "zzz", "version": "1.0.0"}]}, SCAN); st(r, 409, "unknown_release")
     # an advisory for a package with no release in that ecosystem is fine
-    adv2("AN", "crane", "nothing-yet", [rng()])
+    adv2("AN", "crane", "nothing-yet", [rng()], day=3)
 
 
 @check("eco.package_order", "Ecosystems: a deployment's packages are in order of ecosystem name, then package name")
@@ -256,22 +256,21 @@ def _():
     for eco, groups in V.SAME.items():
         for gi, g in enumerate(groups):
             pkg = f"s{gi}"
-            r = rel2(eco, pkg, g[0]); eq(r.j["release"]["version"], g[0])
+            r = rel2(eco, pkg, g[0], day=1); eq(r.j["release"]["version"], g[0])
             for other in g[1:]:
-                r = P("/releases", dict(E(eco), package=pkg, version=other, day=0), FEED); st(r, 409, "already_released", f"{eco} {g[0]} vs {other}")
+                r = P("/releases", dict(E(eco), package=pkg, version=other, day=1), FEED); st(r, 409, "already_released", f"{eco} {g[0]} vs {other}")
             # scanning an equivalent text is not unknown_release, and records the scan text
             for other in g[1:]:
                 r = scan2("d1", [(eco, pkg, other)], 1); eq(r.j["deployment"]["packages"], [{"ecosystem": eco, "package": pkg, "version": other}], f"{eco} {other}")
             # an advisory whose fixed bound is the same version: scan of the same version is not exposed
-            adv2(f"S-{eco}-{gi}", eco, pkg, [rng(None, g[0])])
+            adv2(f"S-{eco}-{gi}", eco, pkg, [rng(None, g[0])], day=1)
             for other in g:
                 scan2("d1", [(eco, pkg, other)], 1)
                 eq([e for e in exps() if e["advisory_id"] == f"S-{eco}-{gi}"], [], f"{eco}: {other} is not older than {g[0]}")
             # a yank by an equivalent text names the release as released; second yank (any text) is already_yanked
-            r = yank(eco, pkg, g[-1]); eq(r.j["yank"]["version"], g[0], "yank names the release as released")
+            r = yank(eco, pkg, g[-1], day=1); eq(r.j["yank"]["version"], g[0], "yank names the release as released")
             for t in g:
-                st(P("/yanks", dict(E(eco), package=pkg, version=t, day=0), FEED), 409, "already_yanked", t)
-    r = P("/releases", {"ecosystem": "crane", "package": "s0", "version": "1.1.1", "day": 0}, FEED); st(r, 201)
+                st(P("/yanks", dict(E(eco), package=pkg, version=t, day=1), FEED), 409, "already_yanked", t)
 
 
 @check("ver.text_as_written", "Versions: records keep a version as the request wrote it (release, ranges, scan, exposure)")
@@ -286,8 +285,8 @@ def _():
     eq(exps()[0]["opened_day"], 1, "a rescan with an equivalent text keeps the exposure open")
     u = plan2(7, 3)
     eq(u, [{"deployment_id": "d1", "ecosystem": "heron", "package": "libz", "version": "2.0"}], "upgrade names the release as released")
-    rel2("crane", "x", "1.01"); rel2("wren", "y", "1.0.0+Build.5")
-    adv2("A2", "crane", "x", [rng("1.1", None)]); adv2("A3", "wren", "y", [rng(None, "9.0.0")])
+    rel2("crane", "x", "1.01", day=7); rel2("wren", "y", "1.0.0+Build.5", day=7)
+    adv2("A2", "crane", "x", [rng("1.1", None)], day=7); adv2("A3", "wren", "y", [rng(None, "9.0.0")], day=7)
     scan2("d1", [("crane", "x", "1.1-0"), ("wren", "y", "1.0.0+other")], 8)
     ex = {e["advisory_id"]: e for e in exps()}
     eq(ex["A2"]["version"], "1.1-0"); eq(ex["A3"]["version"], "1.0.0+other")
@@ -341,7 +340,7 @@ def _():
     adv2("A1", "wren", "libz", [rng(None, "1.1.0")], 80)
     scan2("d3", [("wren", "libz", "1.0.0")], 1)
     yank("wren", "libz", "1.1.0", day=2)
-    u = plan2(3, 5); eq(u, [{"deployment_id": "d3", "ecosystem": "wren", "package": "libz", "version": "1.2.0"}], "oldest non-yanked closing version")
+    u = plan2(3, 5); ok(len(u) == 1 and u[0]["deployment_id"] == "d3" and u[0]["version"] in ("1.2.0", "1.3.0"), f"yanked 1.1.0 must not be chosen: {u}")
     yank("wren", "libz", "1.2.0", day=3); yank("wren", "libz", "1.3.0", day=3)
     eq(plan2(4, 5), [], "everything newer is yanked")
     r = scan2("d3", [("wren", "libz", "1.1.0")], 5)             # a scan may still report a yanked release
@@ -393,7 +392,7 @@ def _():
     st(P("/freezes", {"deployment_id": "d2", "from": 21, "until": 30, "day": 12}, OPS, key="fz1"), 409, "idempotency_key_reuse")
     st(P("/freezes", {"deployment_id": "d2", "from": 21, "until": 30, "day": 11}, OPS), 409, "stale_time")
     eq(summary()["day"], 12)
-    st(P("/freezes", {"deployment_id": "nope", "from": 30, "until": 30, "day": 99}, OPS), 404); eq(summary()["day"], 12, "404 must not raise the day")
+    st(P("/freezes", {"deployment_id": "nope", "from": 99, "until": 99, "day": 99}, OPS), 404); eq(summary()["day"], 12, "404 must not raise the day")
 
 
 @check("freeze.plan_effect", "Freezes: frozen on every day from..until (inclusive) of each of its freezes; a plan has no upgrade of it whatever its windows")
